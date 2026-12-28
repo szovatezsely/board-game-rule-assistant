@@ -43,11 +43,11 @@ Parameters:
     Default: gemini-3.8-flash-tts
   TableReadCapacity:
     Type: Number
-    Default: 20
+    Default: 10
     Description: Provisioned reads; all tables of the account share 25 free units.
   TableWriteCapacity:
     Type: Number
-    Default: 20
+    Default: 10
     Description: Provisioned writes; all tables of the account share 25 free units.
 
 Resources:

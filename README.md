@@ -324,7 +324,7 @@ browser ─► CloudFront ─► Lambda function URL ─► Lambda "rulebook-ass
 | Service | Always-free allowance | This app |
 | --- | --- | --- |
 | Lambda | 1M requests and 400,000 GB-seconds a month | Measured on the live deployment: the 8-page sample, from upload to finished narration, used about 940 GB-s (a 6-minute background run, 42 seconds of voice recording and every page poll), so about 0.25% of the monthly allowance |
-| DynamoDB | 25 GB, 25 read and 25 write capacity units | One table, provisioned at 20/20 (on-demand mode is not free) |
+| DynamoDB | 25 GB, 25 read and 25 write capacity units | One table, provisioned at 10/10 (on-demand mode is not free). The busiest five minutes measured, while a rulebook was processed, averaged 0.7 reads and 0.2 writes a second |
 | CloudFront | 1 TB out and 10M requests a month | |
 | CloudWatch Logs | 5 GB | Logs are kept for 7 days |
 | S3 | **none after the first year** | About $0.025 per GB a month. The sample rulebook takes 4.3 MB (photos shrunk in the browser, cover, a 5½-minute MP3), so a hundredth of a cent; the deployment bucket's packages add about a cent |
@@ -337,7 +337,9 @@ average).
 **What you need:** an AWS account, the AWS CLI signed in, Docker, `zip` and
 `jq`. The 25 free DynamoDB capacity units are shared by every table in the
 account and region, so if you already have provisioned tables there, lower
-`TableReadCapacity` / `TableWriteCapacity` in `deploy/aws/template.yaml`. Setting
+`TableReadCapacity` / `TableWriteCapacity` in `deploy/aws/template.yaml`. On an existing stack,
+`deploy.sh` keeps the values it was created with; change them with a stack update that sets those
+two parameters (the template's defaults only apply to a new stack). Setting
 a small budget alert in the AWS console is a good idea either way.
 
 **Deploy** (the first run takes about 10 minutes, most of it CloudFront):
