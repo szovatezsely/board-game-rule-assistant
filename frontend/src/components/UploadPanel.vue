@@ -10,6 +10,7 @@ const title = ref('')
 const files = ref<File[]>([])
 const dragging = ref(false)
 const submitting = ref(false)
+const uploaded = ref(0)
 const errorMessage = ref<string | null>(null)
 const fileInput = ref<HTMLInputElement | null>(null)
 
@@ -20,9 +21,9 @@ const totalSizeMb = computed(
 )
 
 /**
- * Natural sort so `2. oldal` lands before `10. oldal`. The backend sorts by
- * filename too, but showing the real order here means the user can verify it
- * before spending Groq calls on a mis-ordered rulebook.
+ * Natural sort so `2. oldal` lands before `10. oldal`. The list order is the
+ * upload order, so showing it here means the user can verify it before
+ * spending Groq calls on a mis-ordered rulebook.
  */
 const collator = new Intl.Collator('hu', { numeric: true, sensitivity: 'base' })
 
@@ -84,9 +85,12 @@ function reset() {
 async function submit() {
   if (!files.value.length || submitting.value) return
   submitting.value = true
+  uploaded.value = 0
   errorMessage.value = null
   try {
-    const created = await store.createGame(files.value, title.value)
+    const created = await store.createGame(files.value, title.value, (done) => {
+      uploaded.value = done
+    })
     reset()
     emit('created', created.id)
   } catch (e) {
@@ -223,7 +227,7 @@ async function submit() {
         @click="submit"
       >
         <span v-if="submitting" class="spinner" aria-hidden="true"></span>
-        {{ submitting ? 'Feltöltés…' : 'Feldolgozás indítása' }}
+        {{ submitting ? `Feltöltés… ${uploaded}/${files.length}` : 'Feldolgozás indítása' }}
       </button>
       <p class="upload__note muted">
         A feldolgozás a háttérben fut, közben bezárhatod az oldalt.

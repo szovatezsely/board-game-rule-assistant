@@ -1,3 +1,4 @@
 piper-tts==1.7.0
+lameenc==1.9.0
 fastapi==0.115.6
 uvicorn[standard]==0.34.0

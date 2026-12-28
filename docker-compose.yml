@@ -1,56 +1,81 @@
+# Local stack: the same app that runs on AWS, with local stand-ins for the AWS
+# services it uses.
+#
+#   app       Kotlin backend + built Vue frontend      (AWS: Lambda behind CloudFront)
+#   dynamodb  DynamoDB Local                           (AWS: DynamoDB)
+#   s3        S3Mock, an S3-compatible object store    (AWS: S3)
+#   tts       Gemini TTS / Piper behind a small API    (AWS: the TTS Lambda function)
+#
+# Background work runs on a thread in the app instead of a Lambda invocation.
 services:
-  db:
-    image: postgres:17-alpine
-    environment:
-      POSTGRES_DB: ${POSTGRES_DB:-boardgames}
-      POSTGRES_USER: ${POSTGRES_USER:-boardgames}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-boardgames}
+  dynamodb:
+    image: amazon/dynamodb-local:latest
+    command: ['-jar', 'DynamoDBLocal.jar', '-sharedDb', '-dbPath', '/home/dynamodblocal/data']
+    # The image runs as a non-root user that cannot write a fresh named volume.
+    user: root
     volumes:
-      - db-data:/var/lib/postgresql/data
-    healthcheck:
-      # The backend runs Flyway on startup, so it must not connect before
-      # Postgres is genuinely accepting queries.
-      test: ['CMD-SHELL', 'pg_isready -U ${POSTGRES_USER:-boardgames} -d ${POSTGRES_DB:-boardgames}']
-      interval: 5s
-      timeout: 5s
-      retries: 20
+      - dynamodb-data:/home/dynamodblocal/data
+    restart: unless-stopped
+
+  s3:
+    image: adobe/s3mock:latest
+    environment:
+      COM_ADOBE_TESTING_S3MOCK_STORE_ROOT: /data
+      COM_ADOBE_TESTING_S3MOCK_STORE_RETAIN_FILES_ON_EXIT: 'true'
+      COM_ADOBE_TESTING_S3MOCK_STORE_INITIAL_BUCKETS: rulebook-assistant
+    user: root
+    ports:
+      # Published because the browser plays the narration straight from here,
+      # through a signed link, just as it plays it from S3 on AWS.
+      - '${S3_PORT:-9090}:9090'
+    volumes:
+      - s3-data:/data
     restart: unless-stopped
 
   tts:
     build:
       context: ./tts
+      target: service
     environment:
       PIPER_MODEL: /models/hu_HU-anna-medium.onnx
       # Optional. With a key, narration uses Gemini TTS, with Piper as fallback.
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
-      GEMINI_TTS_MODEL: ${GEMINI_TTS_MODEL:-gemini-3.8-flash-tts}
-      GEMINI_TTS_VOICE: ${GEMINI_TTS_VOICE:-Kore}
     healthcheck:
       test: ['CMD-SHELL', 'curl -fsS http://localhost:8200/health || exit 1']
       interval: 15s
       timeout: 5s
-      # The ONNX voice takes a few seconds to load on first start.
       start_period: 30s
       retries: 5
     restart: unless-stopped
 
-  backend:
+  app:
     build:
-      context: ./backend
+      context: .
+      dockerfile: backend/Dockerfile
+      target: runtime
     ports:
-      # Published so `npm run dev` can proxy to it during frontend development,
-      # and so the API can be exercised directly with curl.
-      - '${BACKEND_PORT:-8080}:8080'
+      - '${APP_PORT:-8081}:8080'
     environment:
-      DATABASE_URL: jdbc:postgresql://db:5432/${POSTGRES_DB:-boardgames}
-      DATABASE_USER: ${POSTGRES_USER:-boardgames}
-      DATABASE_PASSWORD: ${POSTGRES_PASSWORD:-boardgames}
+      STORAGE_DYNAMODB_ENDPOINT: http://dynamodb:8000
+      STORAGE_S3_ENDPOINT: http://s3:9090
+      STORAGE_S3_PUBLIC_ENDPOINT: http://localhost:${S3_PORT:-9090}
+      STORAGE_CREATE_IF_MISSING: 'true'
+      # Any values do for the local stand-ins; real AWS credentials never go here.
+      AWS_REGION: eu-central-1
+      AWS_ACCESS_KEY_ID: local
+      AWS_SECRET_ACCESS_KEY: local
+      WORKER_MODE: local
+      TTS_MODE: http
       TTS_BASE_URL: http://tts:8200
+      # Empty disables the login page locally.
+      APP_PASSWORD: ${APP_PASSWORD:-}
       # Required. Get a free key at https://console.groq.com/keys
       GROQ_API_KEY: ${GROQ_API_KEY:-}
       # Optional. Free key at https://aistudio.google.com/apikey
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       GEMINI_MODELS: ${GEMINI_MODELS:-gemini-3.8-flash,gemini-3.5-flash}
+      GEMINI_TTS_MODEL: ${GEMINI_TTS_MODEL:-gemini-3.8-flash-tts}
+      GEMINI_TTS_VOICE: ${GEMINI_TTS_VOICE:-Kore}
       GROQ_TEXT_MODEL: ${GROQ_TEXT_MODEL:-openai/gpt-oss-120b}
       GROQ_VISION_MODEL: ${GROQ_VISION_MODEL:-qwen/qwen3.8-27b}
       GROQ_SUMMARY_MODEL: ${GROQ_SUMMARY_MODEL:-qwen/qwen3.8-27b}
@@ -67,21 +92,14 @@ services:
       INGESTION_MAX_IMAGE_EDGE: ${INGESTION_MAX_IMAGE_EDGE:-1600}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
     depends_on:
-      db:
-        condition: service_healthy
+      dynamodb:
+        condition: service_started
+      s3:
+        condition: service_started
       tts:
         condition: service_started
     restart: unless-stopped
 
-  frontend:
-    build:
-      context: ./frontend
-    ports:
-      - '${APP_PORT:-8081}:80'
-    depends_on:
-      backend:
-        condition: service_started
-    restart: unless-stopped
-
 volumes:
-  db-data:
+  dynamodb-data:
+  s3-data:

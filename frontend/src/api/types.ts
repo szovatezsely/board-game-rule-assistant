@@ -52,6 +52,23 @@ export interface ServiceStatus {
   imageCapableModels: string[]
 }
 
+/** The login state. `required` is false when the server runs without a password (locally). */
+export interface Session {
+  required: boolean
+  authenticated: boolean
+}
+
+/**
+ * The spoken summary: `READY` with a time-limited link to the MP3, `PENDING`
+ * while it is being recorded, `MISSING` when there is none for this summary yet.
+ */
+export interface Narration {
+  status: 'READY' | 'PENDING' | 'MISSING'
+  url?: string | null
+  engine?: string | null
+  errorMessage?: string | null
+}
+
 /** Error shape returned by the backend's exception handler. */
 export interface ApiErrorBody {
   message: string

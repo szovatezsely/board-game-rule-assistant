@@ -129,14 +129,14 @@ class ChatService(
                 contextWarning = warning,
             )
         } catch (e: Exception) {
-            chats.delete(asked.id)
+            chats.delete(asked)
             throw e
         }
 
         // The conversation may have been cleared while the model was thinking.
         // Storing the answer then would leave it orphaned at the top of an
         // otherwise empty chat, so it is returned without being kept.
-        if (!chats.exists(asked.id)) {
+        if (!chats.exists(asked)) {
             log.info("Chat for '{}' was cleared while answering; not storing the answer", game.title)
             return ChatMessage(UUID.randomUUID(), gameId, ChatRole.ASSISTANT, answer, Instant.now())
         }

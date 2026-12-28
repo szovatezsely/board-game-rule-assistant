@@ -8,7 +8,7 @@ import java.util.UUID
  * polls the game until it reaches [READY] or [FAILED].
  */
 enum class GameStatus {
-    /** Images stored, waiting for a worker slot. */
+    /** Images stored, waiting for a worker run to pick the game up. */
     PENDING,
 
     /** Vision model is reading the pages one by one. */
@@ -34,18 +34,24 @@ data class Game(
     val errorMessage: String? = null,
     val pageCount: Int = 0,
     val pagesProcessed: Int = 0,
+    /** Only loaded by the detail view; listings carry [hasSummary] instead. */
     val summary: String? = null,
+    val hasSummary: Boolean = !summary.isNullOrBlank(),
     val hasCover: Boolean = false,
     val createdAt: Instant,
     val updatedAt: Instant,
 )
 
+/**
+ * One uploaded page and what is known about its transcript. The transcript
+ * text itself is stored separately, so listing page states stays cheap.
+ */
 data class GamePage(
-    val id: UUID,
     val gameId: UUID,
     val pageNumber: Int,
     val imageMime: String,
-    val transcript: String?,
+    val transcribed: Boolean,
+    val characterCount: Int,
     val printedPageNumber: Int? = null,
 )
 
@@ -69,11 +75,20 @@ data class ChatMessage(
     val createdAt: Instant,
 )
 
+enum class AudioState { PENDING, READY, FAILED }
+
+/**
+ * The narration of a game's summary. The recording itself lives in object
+ * storage under [objectKey]; [summaryHash] identifies the summary text and the
+ * voice that spoke it, so a changed summary or voice invalidates it.
+ */
 data class StoredAudio(
-    val summaryHash: String,
-    val mimeType: String,
-    val audioData: ByteArray,
-) {
-    override fun equals(other: Any?): Boolean = this === other
-    override fun hashCode(): Int = summaryHash.hashCode()
-}
+    val state: AudioState,
+    val summaryHash: String? = null,
+    val engine: String? = null,
+    val objectKey: String? = null,
+    val mimeType: String? = null,
+    val errorMessage: String? = null,
+    val runId: String? = null,
+    val updatedAt: Instant,
+)

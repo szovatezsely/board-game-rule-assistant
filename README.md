@@ -8,6 +8,10 @@ you uploaded**.
 Built for Hungarian rulebooks end to end — the transcription, the summary, the
 narration voice and the answers are all Hungarian.
 
+It runs locally with Docker, or on AWS within the always-free allowances
+(everything except a few cents of S3 storage), behind a password. See
+[Running it on AWS](#running-it-on-aws-free).
+
 ---
 
 ## What it does
@@ -28,7 +32,7 @@ narration voice and the answers are all Hungarian.
    credits and legal matter are dropped; the element list is always complete.
 4. **Press play.** The summary is narrated by a Hungarian neural voice: Gemini
    TTS when a Gemini key is configured, offline Piper otherwise. The audio is
-   cached server-side per voice, so replaying it is instant and costs nothing.
+   stored as an MP3 per voice, so replaying it is instant and costs nothing.
    Tempo is adjustable and you can restart from the beginning at any time.
 5. **Ask about edge cases.** "What if the draw pile runs out mid-turn?" The
    assistant may reason lightly across sections and will show its derivation, but
@@ -62,13 +66,13 @@ conclusion.
 | Layer | Choice | Why |
 | --- | --- | --- |
 | Frontend | Vue 3 + TypeScript, Vite, Pinia, Vue Router | SPA with polling-driven progress; strict type checking in the build |
-| Backend | Kotlin + Spring Boot 3.5 (Java 17) | Plain Spring JDBC over an ORM — see below |
-| Database | PostgreSQL 17 + Flyway | Rulebooks, transcripts, chat history and cached audio |
+| Backend | Kotlin + Spring Boot 3.5 (Java 21) | Also serves the built frontend, so there is a single origin |
+| Data | DynamoDB (one table) + S3 | Rulebooks, transcripts and chat in DynamoDB; page photos, covers and narration MP3s in S3. Locally: DynamoDB Local and an S3 emulator |
 | Page reading | Groq `qwen/qwen3.8-27b` | The one image-capable model on Groq's current catalogue; handles Hungarian diacritics well |
 | Summary | Google `gemini-3.8-flash` when `GEMINI_API_KEY` is set, else Groq `qwen/qwen3.8-27b` | Gemini won a side-by-side Hungarian quality test clearly (below) |
 | Q&A | Groq `openai/gpt-oss-120b`, `reasoning_effort: low` | Reasoning helps combine separate rules |
-| Speech | Gemini TTS `gemini-3.8-flash-tts` (voice Kore), falling back to Piper `hu_HU-anna-medium` | Gemini sounds natural; Piper is fully offline but noticeably synthetic |
-| Serving | nginx (static + API reverse proxy) | Single origin, so the frontend needs no API host config |
+| Speech | Gemini TTS `gemini-3.8-flash-tts` (voice Kore), falling back to Piper `hu_HU-anna-medium`, as 64 kbps MP3 | Gemini sounds natural; Piper is fully offline but noticeably synthetic |
+| Hosting | AWS Lambda (Spring Boot through the Lambda Web Adapter, with SnapStart; TTS as a Python Lambda), CloudFront, DynamoDB, S3 | All inside the always-free tier; see below |
 
 ### Notable decisions
 
@@ -180,11 +184,15 @@ for only a handful of pages. So:
   assistant says the book was only partly available rather than claiming it is
   silent on a rule that was simply not sent.
 
-**Hand-written SQL instead of JPA.** Pages and cached audio are multi-megabyte
-`BYTEA` columns. An ORM aggregate mapper drags those bytes into every library
-listing, and `@Lob` lazy loading is unreliable in practice. Each query selects
-exactly the columns its caller needs — note `cover_image IS NOT NULL AS has_cover`,
-which reports cover presence without transferring the image.
+**Bytes in S3, text in DynamoDB.** Page photos, covers and narration are
+stored in S3 and never pass through a database query, so the library listing
+reads only small items. Everything that belongs to one rulebook sits under one
+DynamoDB partition key (`GAME#<id>`), with sort keys for the summary
+(`SUMMARY`), the per-page state (`PAGE#0001`), the transcripts (`TEXT#0001`) and
+the chat (`CHAT#<time>#<id>`); the transcripts are kept apart from the page
+state so a progress poll does not read every transcript. Narration is played
+straight from S3 through a link that is valid for an hour, so the audio never
+goes through the app.
 
 **Ingestion is paced by the server's own rate-limit headers.** Groq meters
 tokens per minute per model. The first version tracked a 60-second sliding window
@@ -196,17 +204,29 @@ reserves a modest completion budget first and re-reads only a page that actually
 runs out, instead of reserving for the densest page every time. Rulebooks are
 still processed one at a time; 429 responses are retried honouring `Retry-After`.
 
-**Ingestion is resumable.** Each page transcript is committed as it arrives, and a
+**Ingestion is resumable.** Each page transcript is saved as it arrives, and a
 retry only requests pages still missing — a failure at page 30 of 40 never
-re-pays for the first 29. Games left mid-flight by a container restart are marked
-failed at startup, so the UI shows an actionable error instead of a spinner that
-never resolves.
+re-pays for the first 29. A game whose processing stopped without a word (no
+progress for 20 minutes) is shown as failed, so the UI offers *Újra* instead of a
+spinner that never resolves.
 
-**Images are downscaled before upload.** Phone photos are 8–12 MP; rulebook text
-stays perfectly legible at 1600px on the long edge, and vision token cost scales
-with resolution. EXIF orientation is honoured, because a page handed to the model
-sideways transcribes badly. Downscaling is what makes a 40-page rulebook
-affordable on a free tier.
+**Background work runs in steps of at most 11 minutes.** On AWS a Lambda call
+may last 15 minutes at most, and reading a long rulebook on the free Groq tier
+takes longer. So a background run stops starting new pages after 11 minutes and
+hands over to a fresh run, which carries on from the first unread page (that is
+what the resumable ingestion above is for). The summary is started only when at
+least 10 minutes are left, because Gemini can take several minutes to write it.
+Each run carries a token, recorded on the game, so a run that was replaced (by
+*Újra*, say) notices and stops instead of working in parallel. Locally the same
+code runs on a background thread.
+
+**Images are downscaled in the browser before upload.** Phone photos are
+8–12 MP; rulebook text stays perfectly legible at 1600px on the long edge, and
+vision token cost scales with resolution. The browser shrinks each photo to a
+1600px JPEG (EXIF orientation honoured, because a page handed to the model
+sideways transcribes badly) and uploads the pages one by one, so a 40-page
+rulebook never has to fit into one request. Downscaling is what makes a 40-page
+rulebook affordable on a free tier.
 
 ---
 
@@ -241,6 +261,9 @@ Then put your key in `.env`:
 GROQ_API_KEY=gsk_...
 ```
 
+`APP_PASSWORD` sets the password of the login screen. It is required on AWS;
+locally you can leave it empty to skip the login.
+
 The app starts without a key, but it will show a warning banner and refuse to
 process uploads, rather than failing silently.
 
@@ -266,13 +289,102 @@ The first build takes a few minutes: it compiles the Kotlin backend, builds the
 frontend, and bakes the 63 MB Piper voice into the TTS image so no model is
 downloaded at runtime.
 
+The local stack mirrors the AWS one: the same app image talks to DynamoDB
+Local and an S3 emulator ([adobe/s3mock](https://github.com/adobe/S3Mock)), and
+narration is fetched from the emulator on port 9090 through the same kind of
+link S3 gives out.
+
 ### Stopping
 
 ```bash
 docker compose down
 ```
 
-Add `-v` to also drop the database volume and delete every stored rulebook.
+Add `-v` to also drop the DynamoDB and S3 volumes and delete every stored
+rulebook.
+
+---
+
+## Running it on AWS (free)
+
+The same app runs on AWS for a single person's occasional use without a
+monthly bill, using only services with an *always-free* allowance (one that
+does not end after the first year):
+
+```
+browser ─► CloudFront ─► Lambda function URL ─► Lambda "rulebook-assistant"
+                                                (Spring Boot: API + the built frontend)
+                                                 ├─ DynamoDB table: games, transcripts, chat
+                                                 ├─ S3 bucket: page photos, covers, narration MP3s
+                                                 ├─ calls itself asynchronously for background work
+                                                 └─ calls Lambda "rulebook-assistant-tts"
+                                                    (Gemini TTS / Piper → MP3 into S3)
+```
+
+| Service | Always-free allowance | This app |
+| --- | --- | --- |
+| Lambda | 1M requests and 400,000 GB-seconds a month | Measured on the live deployment: the 8-page sample, from upload to finished narration, used about 940 GB-s (a 6-minute background run, 42 seconds of voice recording and every page poll), so about 0.25% of the monthly allowance |
+| DynamoDB | 25 GB, 25 read and 25 write capacity units | One table, provisioned at 20/20 (on-demand mode is not free) |
+| CloudFront | 1 TB out and 10M requests a month | |
+| CloudWatch Logs | 5 GB | Logs are kept for 7 days |
+| S3 | **none after the first year** | About $0.025 per GB a month. The sample rulebook takes 4.3 MB (photos shrunk in the browser, cover, a 5½-minute MP3), so a hundredth of a cent; the deployment bucket's packages add about a cent |
+
+Lambda SnapStart costs nothing extra for Java. The app is started once per
+deploy and snapshotted; a request that finds no warm instance restores that
+snapshot in under a second instead of starting Spring Boot (measured: 0.7 s on
+average).
+
+**What you need:** an AWS account, the AWS CLI signed in, Docker, `zip` and
+`jq`. The 25 free DynamoDB capacity units are shared by every table in the
+account and region, so if you already have provisioned tables there, lower
+`TableReadCapacity` / `TableWriteCapacity` in `deploy/aws/template.yaml`. Setting
+a small budget alert in the AWS console is a good idea either way.
+
+**Deploy** (the first run takes about 10 minutes, most of it CloudFront):
+
+```bash
+AWS_PROFILE=<your profile> ./deploy/aws/deploy.sh
+```
+
+The script builds two packages in Docker (the app with the frontend inside it,
+and the TTS function with Piper and its voice), uploads them to a deployment
+bucket it creates, and deploys the CloudFormation stack in
+`deploy/aws/template.yaml`. It reads the keys and the password from `.env` and
+hands them over as hidden stack parameters; they end up as Lambda environment
+variables and are never printed. It prints the address at the end. Run it again
+to deploy changes or a new password; a package that did not change is not
+uploaded again. `AWS_REGION` (default `eu-central-1`) and
+`STACK_NAME` (default `rulebook-assistant`) can be overridden.
+
+**Password.** Everything under `/api` needs a login, which lasts 30 days per
+browser (an HttpOnly cookie signed with a key derived from the password). A
+wrong password costs a one-second wait. The Lambda function URL is public as
+well, but it answers the same way, and the internal path background runs use
+needs a separate token derived from the password.
+
+**Differences from running it locally.** None in what the app does. Pacing for
+Groq's per-minute token limit is kept per Lambda instance, so a question asked
+while a rulebook is being read can meet a Groq rate-limit pause; it is retried
+automatically. A request through CloudFront may take 60 seconds at most, which
+is far more than an answer needs; everything slow runs in the background.
+
+**Removing it.** Delete the stack; the data bucket has to be emptied first:
+
+```bash
+aws cloudformation describe-stacks --stack-name rulebook-assistant \
+  --query "Stacks[0].Outputs[?OutputKey=='Bucket'].OutputValue" --output text
+```
+
+```bash
+aws s3 rm s3://<bucket from above> --recursive
+```
+
+```bash
+aws cloudformation delete-stack --stack-name rulebook-assistant
+```
+
+Finally empty and delete the `rulebook-assistant-deploy-…` bucket in the S3
+console (its *Empty* button also removes the older package versions).
 
 ---
 
@@ -329,24 +441,26 @@ with no memory of the old conversation.
 
 ## Local development
 
-Backend and TTS in containers, frontend on Vite with hot reload:
+Everything in containers, frontend on Vite with hot reload:
 
 ```bash
-docker compose up --build db tts backend
+docker compose up --build
 ```
 
 ```bash
 cd frontend && npm install && npm run dev
 ```
 
-The dev server runs on <http://localhost:5173> and proxies `/api` to the backend
-on port 8080, so the same relative URLs work in every environment.
+The dev server runs on <http://localhost:5173> and proxies `/api` to the app
+on port 8081, so the same relative URLs work in every environment.
 
-Backend tests:
+Backend tests (they need JDK 21; Gradle 8.14 does not run on newer JDKs):
 
 ```bash
 cd backend && ./gradlew test
 ```
+
+To build the AWS packages without deploying: `./deploy/aws/deploy.sh --build-only`.
 
 ---
 
@@ -354,31 +468,41 @@ cd backend && ./gradlew test
 
 | Method | Path | Purpose |
 | --- | --- | --- |
+| `GET` | `/api/auth/session` | Whether a login is required and whether this browser has one |
+| `POST` | `/api/auth/login` | `{ "password": "..." }`; sets the session cookie |
+| `POST` | `/api/auth/logout` | Clears the session cookie |
 | `GET` | `/api/status` | Whether a Groq key is configured, and which models are in use |
 | `GET` | `/api/games` | Library listing |
-| `POST` | `/api/games` | Upload pages (multipart: `files[]`, optional `title`) |
+| `POST` | `/api/uploads` | Start an upload; returns its id |
+| `PUT` | `/api/uploads/{id}/pages/{n}` | One page image as the raw request body (at most 4 MB) |
+| `POST` | `/api/games` | `{ "uploadId", "pageCount", "title"? }`: create the game from the uploaded pages and start reading them |
 | `GET` | `/api/games/{id}` | Detail, including summary and per-page state |
 | `DELETE` | `/api/games/{id}` | Delete a game and everything belonging to it |
 | `POST` | `/api/games/{id}/retry` | Resume a failed ingestion, keeping existing transcripts |
 | `POST` | `/api/games/{id}/rescan` | Discard transcripts and re-read every page (one call per page) |
 | `POST` | `/api/games/{id}/summary/regenerate` | Rewrite the summary from stored transcripts |
 | `GET` | `/api/games/{id}/cover` | Cover thumbnail |
-| `GET` | `/api/games/{id}/summary/audio` | Narration WAV (synthesised once, then cached) |
+| `POST` | `/api/games/{id}/summary/audio` | Start recording the narration unless it exists; same answer as `GET` |
+| `GET` | `/api/games/{id}/summary/audio` | `{ "status": "READY", "url" }` with a one-hour link to the MP3, `PENDING` while it is recorded, or `MISSING` |
 | `GET` | `/api/games/{id}/chat` | Chat history |
 | `POST` | `/api/games/{id}/chat` | Ask a question |
 | `DELETE` | `/api/games/{id}/chat` | Clear chat history |
 
 Errors return `{ "message": "<Hungarian text>", "code": "<MACHINE_CODE>" }`, so
-the UI can show the message directly and branch on the code.
+the UI can show the message directly and branch on the code. Without a valid
+session every `/api` call except `/api/auth/*` answers `401 AUTH_REQUIRED`.
 
 ---
 
 ## Layout
 
 ```
-backend/    Kotlin + Spring Boot API, Flyway migrations, Groq, Gemini and TTS clients
-frontend/   Vue 3 SPA, nginx config for static serving and API proxying
-tts/        Gemini TTS / Piper wrapper behind a small HTTP API
+backend/      Kotlin + Spring Boot API (also serves the built SPA), storage, background runs,
+              Groq, Gemini and TTS clients; its Dockerfile builds the frontend too
+frontend/     Vue 3 SPA
+tts/          Gemini TTS / Piper to MP3: tts_core.py, with app.py (local HTTP service) and
+              lambda_function.py (AWS) around it
+deploy/aws/   CloudFormation template, deploy script, Lambda start script
 docker-compose.yml
 .env.example
 ```
@@ -387,12 +511,16 @@ docker-compose.yml
 
 ## Configuration reference
 
-Every value below is optional except `GROQ_API_KEY`; see `.env.example`.
+Every value below is optional except `GROQ_API_KEY` (and `APP_PASSWORD` on
+AWS); see `.env.example`. The deploy script sends the same values to AWS, except
+the local-only ports.
 
 | Variable | Default | Notes |
 | --- | --- | --- |
 | `GROQ_API_KEY` | *(none)* | **Required.** |
-| `APP_PORT` | `8081` | Host port for the web UI |
+| `APP_PASSWORD` | *(none)* | Login password. **Required on AWS**; empty locally means no login |
+| `APP_PORT` | `8081` | Host port for the web UI (local only) |
+| `S3_PORT` | `9090` | Host port of the S3 emulator (local only) |
 | `GROQ_TEXT_MODEL` | `openai/gpt-oss-120b` | Q&A |
 | `GROQ_VISION_MODEL` | `qwen/qwen3.8-27b` | Must accept image input; checked at startup |
 | `GROQ_REASONING_FORMAT` | `hidden` | Keeps chain-of-thought out of transcripts |
@@ -430,8 +558,8 @@ Every value below is optional except `GROQ_API_KEY`; see `.env.example`.
   one 8,000-token request is sent, chosen by relevance to the question. The
   assistant is told which pages it has and says so instead of claiming the
   rulebook is silent. The summary is unaffected: it covers the whole book.
-- **No authentication.** Anyone who can reach the port sees every rulebook.
-  Intended for local or trusted-network use.
+- **One shared password, no user accounts.** Everyone who knows the password
+  sees and can change every rulebook. Pick a strong one for the AWS deployment.
 - **The offline voice is robotic.** Piper's Hungarian voices are all "medium"
   quality. With a Gemini key, narration uses Gemini TTS instead; that sends the
   summary text to Google.

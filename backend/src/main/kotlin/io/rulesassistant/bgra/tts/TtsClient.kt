@@ -1,109 +1,165 @@
 package io.rulesassistant.bgra.tts
 
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties
 import com.fasterxml.jackson.annotation.JsonProperty
+import com.fasterxml.jackson.databind.ObjectMapper
 import io.rulesassistant.bgra.config.TtsProperties
+import io.rulesassistant.bgra.storage.BlobStore
 import org.slf4j.LoggerFactory
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty
+import org.springframework.context.annotation.Lazy
 import org.springframework.http.MediaType
 import org.springframework.http.client.JdkClientHttpRequestFactory
 import org.springframework.stereotype.Component
 import org.springframework.web.client.RestClient
+import software.amazon.awssdk.core.SdkBytes
+import software.amazon.awssdk.services.lambda.LambdaClient
+import software.amazon.awssdk.services.lambda.model.InvocationType
 import java.net.http.HttpClient
 import java.time.Duration
+import java.time.Instant
 
 class TtsException(message: String, cause: Throwable? = null) : RuntimeException(message, cause)
 
-@com.fasterxml.jackson.annotation.JsonIgnoreProperties(ignoreUnknown = true)
-private data class HealthResponse(@JsonProperty("engine") val engine: String? = null)
+/** What to read out, and with which voices. */
+data class SpeechRequest(
+    val text: String,
+    /** False while Gemini's daily quota is known to be spent: Piper reads it straight away. */
+    val allowGemini: Boolean,
+    /** Where the finished MP3 must be stored. */
+    val objectKey: String,
+)
 
-private data class SynthesizeRequest(
-    @JsonProperty("text") val text: String,
-    @JsonProperty("length_scale") val lengthScale: Double,
+/** The engine that actually spoke (Gemini, or Piper as fallback). */
+data class SpeechResult(
+    val engine: String,
+    val mimeType: String,
+    /** Set when Gemini reported its daily quota as spent. */
+    val geminiBlockedUntil: Instant?,
 )
 
 /**
- * Client for the TTS sidecar that renders Hungarian speech, with Gemini TTS
- * when configured and offline Piper otherwise.
- *
- * Piper synthesis is CPU-bound and runs at roughly 2.5x realtime, so a long
- * summary can take a couple of minutes; the generous timeout reflects that, and
- * callers cache the result so a summary is only ever synthesised once per voice.
+ * Renders Hungarian speech: Gemini TTS when a key is set, offline Piper
+ * otherwise or as the fallback. The result is an MP3 in object storage.
+ */
+interface SpeechSynthesizer {
+    fun synthesize(request: SpeechRequest): SpeechResult
+}
+
+@JsonIgnoreProperties(ignoreUnknown = true)
+private data class LambdaSpeechResponse(
+    @JsonProperty("engine") val engine: String? = null,
+    @JsonProperty("content_type") val contentType: String? = null,
+    @JsonProperty("gemini_blocked_until") val geminiBlockedUntil: Double? = null,
+    @JsonProperty("error") val error: String? = null,
+)
+
+private fun requestBody(request: SpeechRequest, properties: TtsProperties) = mapOf(
+    "text" to request.text,
+    "length_scale" to properties.lengthScale,
+    "allow_gemini" to request.allowGemini,
+    "gemini_model" to properties.geminiModel,
+    "gemini_voice" to properties.geminiVoice,
+)
+
+/**
+ * Local development: the TTS container answers with the MP3, which is then
+ * stored the same way the TTS Lambda stores it on AWS.
  */
 @Component
-class TtsClient(
+@ConditionalOnProperty(prefix = "tts", name = ["mode"], havingValue = "http", matchIfMissing = true)
+class HttpSpeechSynthesizer(
     private val properties: TtsProperties,
+    private val blobs: BlobStore,
     restClientBuilder: RestClient.Builder,
-) {
+) : SpeechSynthesizer {
     private val log = LoggerFactory.getLogger(javaClass)
 
+    /**
+     * HTTP/1.1 is pinned deliberately: the JDK client otherwise opens with an
+     * h2c upgrade, which uvicorn's h11 worker rejects, and the request body
+     * never arrives. The read timeout is long because a Piper recording of a
+     * long summary takes minutes.
+     */
     private val client: RestClient = restClientBuilder
         .baseUrl(properties.baseUrl)
-        .requestFactory(buildRequestFactory(properties.timeout))
+        .requestFactory(
+            JdkClientHttpRequestFactory(
+                HttpClient.newBuilder()
+                    .version(HttpClient.Version.HTTP_1_1)
+                    .connectTimeout(Duration.ofSeconds(10))
+                    .build(),
+            ).apply { setReadTimeout(properties.timeout) },
+        )
         .build()
 
-    private companion object {
-        /**
-         * HTTP/1.1 is pinned deliberately.
-         *
-         * The JDK HTTP client defaults to HTTP/2 and, over plaintext, opens with
-         * an h2c upgrade request. The TTS sidecar runs on uvicorn's h11 worker,
-         * which speaks HTTP/1.1 only: it rejects the upgrade and the request body
-         * never arrives, so synthesis fails with a confusing "field required"
-         * from FastAPI rather than a connection error.
-         *
-         * The read timeout is generous because synthesis is measured in minutes
-         * for a long summary, not seconds.
-         */
-        fun buildRequestFactory(readTimeout: Duration): JdkClientHttpRequestFactory {
-            val httpClient = HttpClient.newBuilder()
-                .version(HttpClient.Version.HTTP_1_1)
-                .connectTimeout(Duration.ofSeconds(10))
-                .build()
-            return JdkClientHttpRequestFactory(httpClient).apply {
-                setReadTimeout(readTimeout)
-            }
-        }
-    }
-
-    /**
-     * Which engine and voice the sidecar will use, e.g. `gemini:gemini-3.8-flash-tts:Kore`.
-     * Part of the audio cache key, so switching voices re-records the summary
-     * instead of replaying the old voice.
-     */
-    fun engineId(): String = try {
-        client.get().uri("/health").retrieve().body(HealthResponse::class.java)?.engine ?: "unknown"
-    } catch (e: Exception) {
-        log.warn("TTS health check failed: {}", e.message)
-        "unknown"
-    }
-
-    /** Returns WAV bytes for [text]. */
-    /** WAV audio plus the engine that actually produced it (Gemini, or Piper as fallback). */
-    class Synthesis(val audio: ByteArray, val engine: String)
-
-    fun synthesize(text: String): Synthesis {
-        log.info("Requesting speech synthesis for {} characters", text.length)
+    override fun synthesize(request: SpeechRequest): SpeechResult {
+        log.info("Requesting speech synthesis for {} characters", request.text.length)
         val response = try {
             client.post()
                 .uri("/synthesize")
                 .contentType(MediaType.APPLICATION_JSON)
-                .body(SynthesizeRequest(text, properties.lengthScale))
+                .body(requestBody(request, properties))
                 .retrieve()
                 .toEntity(ByteArray::class.java)
-        } catch (e: org.springframework.web.client.RestClientResponseException) {
-            throw TtsException("A felolvasó szolgáltatás hibát adott: ${e.message}", e)
         } catch (e: Exception) {
-            throw TtsException(
-                "A felolvasó szolgáltatás nem érhető el vagy hibát adott: ${e.message}",
-                e,
-            )
+            throw TtsException("A felolvasó szolgáltatás nem érhető el vagy hibát adott: ${e.message}", e)
         }
+        val audio = response.body?.takeIf { it.isNotEmpty() }
+            ?: throw TtsException("A felolvasó szolgáltatás üres hangfájlt adott vissza.")
+        val mime = response.headers.contentType?.toString() ?: "audio/mpeg"
+        blobs.put(request.objectKey, audio, mime)
+        return SpeechResult(
+            engine = response.headers.getFirst("X-TTS-Engine") ?: "unknown",
+            mimeType = mime,
+            geminiBlockedUntil = response.headers.getFirst("X-Gemini-Blocked-Until")
+                ?.toDoubleOrNull()?.let { Instant.ofEpochMilli((it * 1000).toLong()) },
+        )
+    }
+}
 
-        val audio = response.body
-        if (audio == null || audio.isEmpty()) {
-            throw TtsException("A felolvasó szolgáltatás üres hangfájlt adott vissza.")
+/**
+ * On AWS: the TTS Lambda function, called synchronously from a background run.
+ * It writes the MP3 to the bucket itself, so only a small JSON reply comes back.
+ */
+@Component
+@ConditionalOnProperty(prefix = "tts", name = ["mode"], havingValue = "lambda")
+class LambdaSpeechSynthesizer(
+    private val properties: TtsProperties,
+    private val blobs: BlobStore,
+    @Lazy private val lambda: LambdaClient,
+    private val json: ObjectMapper,
+) : SpeechSynthesizer {
+    private val log = LoggerFactory.getLogger(javaClass)
+
+    init {
+        require(properties.functionName.isNotBlank()) { "tts.function-name must be set when tts.mode is lambda" }
+    }
+
+    override fun synthesize(request: SpeechRequest): SpeechResult {
+        log.info("Invoking {} for {} characters of speech", properties.functionName, request.text.length)
+        val payload = requestBody(request, properties) + mapOf("bucket" to blobs.bucket, "key" to request.objectKey)
+        val response = try {
+            lambda.invoke {
+                it.functionName(properties.functionName)
+                    .invocationType(InvocationType.REQUEST_RESPONSE)
+                    .payload(SdkBytes.fromByteArray(json.writeValueAsBytes(payload)))
+            }
+        } catch (e: Exception) {
+            throw TtsException("A felolvasó szolgáltatás nem érhető el: ${e.message}", e)
         }
-        val engine = response.headers.getFirst("X-TTS-Engine") ?: "unknown"
-        log.info("Received {} KB of audio from {}", audio.size / 1024, engine)
-        return Synthesis(audio, engine)
+        val body = response.payload()?.asUtf8String().orEmpty()
+        if (response.functionError() != null) {
+            throw TtsException("A felolvasó szolgáltatás hibát adott: ${body.take(300)}")
+        }
+        val result = json.readValue(body, LambdaSpeechResponse::class.java)
+        if (result.error != null || result.engine == null) {
+            throw TtsException("A felolvasó szolgáltatás hibát adott: ${result.error ?: body.take(300)}")
+        }
+        return SpeechResult(
+            engine = result.engine,
+            mimeType = result.contentType ?: "audio/mpeg",
+            geminiBlockedUntil = result.geminiBlockedUntil?.let { Instant.ofEpochMilli((it * 1000).toLong()) },
+        )
     }
 }

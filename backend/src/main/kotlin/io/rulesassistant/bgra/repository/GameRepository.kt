@@ -2,258 +2,263 @@ package io.rulesassistant.bgra.repository
 
 import io.rulesassistant.bgra.domain.Game
 import io.rulesassistant.bgra.domain.GamePage
-import io.rulesassistant.bgra.domain.GamePageImage
 import io.rulesassistant.bgra.domain.GameStatus
+import io.rulesassistant.bgra.service.GameNotFoundException
 import io.rulesassistant.bgra.service.PageOrder
 import io.rulesassistant.bgra.service.RulebookPage
-import org.springframework.jdbc.core.RowMapper
-import org.springframework.jdbc.core.namedparam.MapSqlParameterSource
-import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate
+import io.rulesassistant.bgra.storage.DynamoTable
+import io.rulesassistant.bgra.storage.DynamoTable.Update
+import io.rulesassistant.bgra.storage.Item
+import io.rulesassistant.bgra.storage.bool
+import io.rulesassistant.bgra.storage.flag
+import io.rulesassistant.bgra.storage.int
+import io.rulesassistant.bgra.storage.long
+import io.rulesassistant.bgra.storage.n
+import io.rulesassistant.bgra.storage.s
+import io.rulesassistant.bgra.storage.str
 import org.springframework.stereotype.Repository
+import java.time.Instant
 import java.util.UUID
 
 /**
- * Hand-written SQL rather than an ORM: pages and audio are multi-megabyte BYTEA
- * columns, and an aggregate mapper would drag them into every library listing.
- * Each query here selects exactly the columns its caller needs.
+ * Games, their pages and transcripts in DynamoDB (see [DynamoTable] for the
+ * key layout). Page images live in object storage, not here.
+ *
+ * Every update of an existing game is conditional on the game still existing:
+ * a background run that keeps working after the user deleted its game must not
+ * quietly bring the game back. Such an update throws [GameNotFoundException],
+ * which ends the run.
  */
 @Repository
-class GameRepository(private val jdbc: NamedParameterJdbcTemplate) {
-
-    private val gameMapper = RowMapper { rs, _ ->
-        Game(
-            id = rs.getObject("id", UUID::class.java),
-            title = rs.getString("title"),
-            status = GameStatus.valueOf(rs.getString("status")),
-            statusDetail = rs.getString("status_detail"),
-            errorMessage = rs.getString("error_message"),
-            pageCount = rs.getInt("page_count"),
-            pagesProcessed = rs.getInt("pages_processed"),
-            summary = rs.getString("summary"),
-            hasCover = rs.getBoolean("has_cover"),
-            createdAt = rs.getTimestamp("created_at").toInstant(),
-            updatedAt = rs.getTimestamp("updated_at").toInstant(),
-        )
-    }
+class GameRepository(private val table: DynamoTable) {
 
     private companion object {
-        /** Note the `cover_image IS NOT NULL` projection: the bytes stay in the database. */
-        const val GAME_COLUMNS = "id, title, status, status_detail, error_message, page_count, " +
-            "pages_processed, summary, cover_image IS NOT NULL AS has_cover, created_at, updated_at"
+        const val GAMES = "GAMES"
+        const val SUMMARY = "SUMMARY"
+        const val PAGE = "PAGE#"
+        const val TEXT = "TEXT#"
+        val IN_PROGRESS = listOf(GameStatus.PENDING, GameStatus.TRANSCRIBING, GameStatus.SUMMARIZING)
 
-        const val EMPTY_TRANSCRIPT = "(transcript IS NULL OR transcript = '')"
-        const val HAS_TRANSCRIPT = "(transcript IS NOT NULL AND transcript <> '')"
+        fun partition(gameId: UUID) = "GAME#$gameId"
+
+        fun pageSk(pageNumber: Int) = PAGE + "%04d".format(pageNumber)
+
+        fun textSk(pageNumber: Int) = TEXT + "%04d".format(pageNumber)
     }
 
-    fun insert(id: UUID, title: String, pageCount: Int): Game {
-        jdbc.update(
-            """
-            INSERT INTO game (id, title, status, status_detail, page_count, pages_processed)
-            VALUES (:id, :title, :status, :detail, :pageCount, 0)
-            """.trimIndent(),
-            MapSqlParameterSource()
-                .addValue("id", id)
-                .addValue("title", title)
-                .addValue("status", GameStatus.PENDING.name)
-                .addValue("detail", "Feldolgozásra vár")
-                .addValue("pageCount", pageCount),
+    private fun now(): Instant = Instant.now()
+
+    private fun toGame(item: Item, summary: String? = null) = Game(
+        id = UUID.fromString(item.str("sk")),
+        title = item.str("title").orEmpty(),
+        status = GameStatus.valueOf(item.str("status") ?: GameStatus.FAILED.name),
+        statusDetail = item.str("statusDetail"),
+        errorMessage = item.str("errorMessage"),
+        pageCount = item.int("pageCount") ?: 0,
+        pagesProcessed = item.int("pagesProcessed") ?: 0,
+        summary = summary,
+        hasSummary = item.flag("hasSummary"),
+        hasCover = item.flag("hasCover"),
+        createdAt = Instant.ofEpochMilli(item.long("createdAt") ?: 0),
+        updatedAt = Instant.ofEpochMilli(item.long("updatedAt") ?: 0),
+    )
+
+    /** Updates the game item, failing loudly if the game no longer exists. */
+    private fun updateGame(id: UUID, update: Update) {
+        update.set("updatedAt", n(now().toEpochMilli()))
+        if (update.condition == null) update.condition("attribute_exists(#pk)")
+        if (!table.update(GAMES, id.toString(), update)) throw GameNotFoundException(id)
+    }
+
+    fun insert(id: UUID, title: String, pageCount: Int, hasCover: Boolean): Game {
+        val timestamp = n(now().toEpochMilli())
+        table.put(
+            mapOf(
+                "pk" to s(GAMES),
+                "sk" to s(id.toString()),
+                "title" to s(title),
+                "status" to s(GameStatus.PENDING.name),
+                "statusDetail" to s("Feldolgozásra vár"),
+                "pageCount" to n(pageCount),
+                "pagesProcessed" to n(0),
+                "hasSummary" to bool(false),
+                "hasCover" to bool(hasCover),
+                "createdAt" to timestamp,
+                "updatedAt" to timestamp,
+            ),
         )
         return requireNotNull(findById(id)) { "Game $id disappeared right after insert" }
     }
 
-    fun findAll(): List<Game> =
-        jdbc.query("SELECT $GAME_COLUMNS FROM game ORDER BY created_at DESC", gameMapper)
+    fun exists(id: UUID): Boolean = table.get(GAMES, id.toString()) != null
 
-    fun findById(id: UUID): Game? =
-        jdbc.query(
-            "SELECT $GAME_COLUMNS FROM game WHERE id = :id",
-            MapSqlParameterSource("id", id),
-            gameMapper,
-        ).firstOrNull()
+    /** The library, newest first. Eventually consistent: it is polled, and a second's lag is harmless. */
+    fun findAll(): List<Game> =
+        table.query(GAMES, consistent = false).map { toGame(it) }.sortedByDescending { it.createdAt }
+
+    fun findById(id: UUID, withSummary: Boolean = false): Game? {
+        val item = table.get(GAMES, id.toString()) ?: return null
+        val summary = if (withSummary && item.flag("hasSummary")) findSummary(id) else null
+        return toGame(item, summary)
+    }
+
+    fun findSummary(id: UUID): String? = table.get(partition(id), SUMMARY)?.str("text")
 
     fun updateStatus(id: UUID, status: GameStatus, detail: String?, errorMessage: String? = null) {
-        jdbc.update(
-            """
-            UPDATE game
-            SET status = :status, status_detail = :detail, error_message = :error, updated_at = now()
-            WHERE id = :id
-            """.trimIndent(),
-            MapSqlParameterSource()
-                .addValue("id", id)
-                .addValue("status", status.name)
-                .addValue("detail", detail)
-                .addValue("error", errorMessage),
+        updateGame(
+            id,
+            Update()
+                .set("status", s(status.name))
+                .set("statusDetail", detail?.let(::s))
+                .set("errorMessage", errorMessage?.let(::s)),
         )
     }
 
     fun updateProgress(id: UUID, pagesProcessed: Int, detail: String) {
-        jdbc.update(
-            """
-            UPDATE game
-            SET pages_processed = :processed, status_detail = :detail, updated_at = now()
-            WHERE id = :id
-            """.trimIndent(),
-            MapSqlParameterSource()
-                .addValue("id", id)
-                .addValue("processed", pagesProcessed)
-                .addValue("detail", detail),
-        )
+        updateGame(id, Update().set("pagesProcessed", n(pagesProcessed)).set("statusDetail", s(detail)))
     }
 
     fun updateSummary(id: UUID, summary: String) {
-        jdbc.update(
-            "UPDATE game SET summary = :summary, updated_at = now() WHERE id = :id",
-            MapSqlParameterSource().addValue("id", id).addValue("summary", summary),
-        )
+        if (!exists(id)) throw GameNotFoundException(id)
+        table.put(mapOf("pk" to s(partition(id)), "sk" to s(SUMMARY), "text" to s(summary)))
+        updateGame(id, Update().set("hasSummary", bool(true)))
     }
 
     fun updateTitle(id: UUID, title: String) {
-        jdbc.update(
-            "UPDATE game SET title = :title, updated_at = now() WHERE id = :id",
-            MapSqlParameterSource().addValue("id", id).addValue("title", title),
-        )
+        updateGame(id, Update().set("title", s(title)))
     }
 
-    fun updateCover(id: UUID, image: ByteArray, mime: String) {
-        jdbc.update(
-            "UPDATE game SET cover_image = :image, cover_mime = :mime, updated_at = now() WHERE id = :id",
-            MapSqlParameterSource()
-                .addValue("id", id)
-                .addValue("image", image)
-                .addValue("mime", mime),
-        )
+    /** Removes the game item and everything in its partition. Returns false if there was no such game. */
+    fun delete(id: UUID): Boolean {
+        if (!exists(id)) return false
+        table.delete(GAMES, id.toString())
+        table.deleteAll(table.query(partition(id), keysOnly = true))
+        return true
     }
 
-    fun findCover(id: UUID): Pair<ByteArray, String>? =
-        jdbc.query(
-            "SELECT cover_image, cover_mime FROM game WHERE id = :id AND cover_image IS NOT NULL",
-            MapSqlParameterSource("id", id),
-        ) { rs, _ -> rs.getBytes("cover_image") to rs.getString("cover_mime") }.firstOrNull()
-
-    fun delete(id: UUID): Boolean =
-        jdbc.update("DELETE FROM game WHERE id = :id", MapSqlParameterSource("id", id)) > 0
+    // ------------------------------------------------------- background runs
 
     /**
-     * Marks work interrupted by a restart as failed. Without this, a container
-     * crash mid-ingestion would leave games spinning in the UI forever.
-     *
-     * PENDING is included deliberately. The ingestion queue lives in memory, so
-     * a PENDING row after a restart has no worker behind it and never will — and
-     * because retrying is only offered for terminal states, leaving it PENDING
-     * would strand the game with no way to recover it.
+     * Names the run that may work on this game next. Any other run — a
+     * duplicate delivery of the same event, or one left over from before a
+     * retry — finds its id no longer current and stops.
      */
-    fun failInterrupted(): Int =
-        jdbc.update(
-            """
-            UPDATE game
-            SET status = 'FAILED',
-                status_detail = NULL,
-                error_message = :message,
-                updated_at = now()
-            WHERE status IN ('PENDING', 'TRANSCRIBING', 'SUMMARIZING')
-            """.trimIndent(),
-            MapSqlParameterSource(
-                "message",
-                "A feldolgozás megszakadt a szolgáltatás újraindulása miatt. " +
-                    "Indítsd újra a feldolgozást.",
-            ),
+    fun assignRun(id: UUID, runId: String) {
+        updateGame(id, Update().set("runId", s(runId)).remove("runClaimedAt"))
+    }
+
+    /** Claims the assigned run, exactly once. False means the run is stale or already taken. */
+    fun claimRun(id: UUID, runId: String): Boolean =
+        table.update(
+            GAMES, id.toString(),
+            Update()
+                .set("runClaimedAt", n(now().toEpochMilli()))
+                .set("updatedAt", n(now().toEpochMilli()))
+                .condition("#runId = :expectedRun AND attribute_not_exists(#runClaimedAt)", ":expectedRun" to s(runId)),
+        )
+
+    fun isCurrentRun(id: UUID, runId: String): Boolean =
+        table.get(GAMES, id.toString())?.str("runId") == runId
+
+    fun clearRun(id: UUID) {
+        updateGame(id, Update().remove("runId").remove("runClaimedAt"))
+    }
+
+    /**
+     * Marks a game that stopped moving as failed, so the UI offers a retry.
+     * Conditional on it not having moved since it was read, so a run that is
+     * merely slow and has just reported progress is left alone.
+     */
+    fun failStalled(game: Game, message: String): Boolean =
+        table.update(
+            GAMES, game.id.toString(),
+            Update()
+                .set("status", s(GameStatus.FAILED.name))
+                .remove("statusDetail")
+                .set("errorMessage", s(message))
+                .set("updatedAt", n(now().toEpochMilli()))
+                .remove("runId")
+                .remove("runClaimedAt")
+                .condition(
+                    "#updatedAt = :seenAt AND #status IN (:p, :t, :s)",
+                    ":seenAt" to n(game.updatedAt.toEpochMilli()),
+                    ":p" to s(IN_PROGRESS[0].name),
+                    ":t" to s(IN_PROGRESS[1].name),
+                    ":s" to s(IN_PROGRESS[2].name),
+                ),
         )
 
     // ------------------------------------------------------------------ pages
 
-    fun insertPage(gameId: UUID, pageNumber: Int, image: ByteArray, mime: String) {
-        jdbc.update(
-            """
-            INSERT INTO game_page (id, game_id, page_number, image_data, image_mime)
-            VALUES (:id, :gameId, :pageNumber, :image, :mime)
-            """.trimIndent(),
-            MapSqlParameterSource()
-                .addValue("id", UUID.randomUUID())
-                .addValue("gameId", gameId)
-                .addValue("pageNumber", pageNumber)
-                .addValue("image", image)
-                .addValue("mime", mime),
+    fun insertPage(gameId: UUID, pageNumber: Int, mime: String) {
+        table.put(
+            mapOf(
+                "pk" to s(partition(gameId)),
+                "sk" to s(pageSk(pageNumber)),
+                "pageNumber" to n(pageNumber),
+                "imageMime" to s(mime),
+                "transcribed" to bool(false),
+                "charCount" to n(0),
+            ),
         )
     }
 
     fun findPages(gameId: UUID): List<GamePage> =
-        jdbc.query(
-            """
-            SELECT id, game_id, page_number, image_mime, transcript, printed_page_number
-            FROM game_page WHERE game_id = :gameId ORDER BY page_number
-            """.trimIndent(),
-            MapSqlParameterSource("gameId", gameId),
-        ) { rs, _ ->
+        table.query(partition(gameId), PAGE).map {
             GamePage(
-                id = rs.getObject("id", UUID::class.java),
-                gameId = rs.getObject("game_id", UUID::class.java),
-                pageNumber = rs.getInt("page_number"),
-                imageMime = rs.getString("image_mime"),
-                transcript = rs.getString("transcript"),
-                printedPageNumber = rs.getObject("printed_page_number") as Int?,
+                gameId = gameId,
+                pageNumber = it.int("pageNumber") ?: 0,
+                imageMime = it.str("imageMime") ?: "image/jpeg",
+                transcribed = it.flag("transcribed"),
+                characterCount = it.int("charCount") ?: 0,
+                printedPageNumber = it.int("printedPageNumber"),
             )
-        }
+        }.sortedBy { it.pageNumber }
 
-    /** Loads a single page's image bytes, called once per page during transcription. */
-    fun findPageImage(gameId: UUID, pageNumber: Int): GamePageImage? =
-        jdbc.query(
-            """
-            SELECT page_number, image_mime, image_data
-            FROM game_page WHERE game_id = :gameId AND page_number = :pageNumber
-            """.trimIndent(),
-            MapSqlParameterSource().addValue("gameId", gameId).addValue("pageNumber", pageNumber),
-        ) { rs, _ ->
-            GamePageImage(
-                pageNumber = rs.getInt("page_number"),
-                imageMime = rs.getString("image_mime"),
-                imageData = rs.getBytes("image_data"),
-            )
-        }.firstOrNull()
-
+    /** Stores a page's transcript. The page state is updated first, so a deleted game fails here. */
     fun updateTranscript(gameId: UUID, pageNumber: Int, transcript: String, printedPageNumber: Int?) {
-        jdbc.update(
-            """
-            UPDATE game_page SET transcript = :transcript, printed_page_number = :printed
-            WHERE game_id = :gameId AND page_number = :pageNumber
-            """.trimIndent(),
-            MapSqlParameterSource()
-                .addValue("gameId", gameId)
-                .addValue("pageNumber", pageNumber)
-                .addValue("transcript", transcript)
-                .addValue("printed", printedPageNumber),
+        val stateUpdated = table.update(
+            partition(gameId), pageSk(pageNumber),
+            Update()
+                .set("transcribed", bool(transcript.isNotBlank()))
+                .set("charCount", n(transcript.length))
+                .set("printedPageNumber", printedPageNumber?.let(::n))
+                .condition("attribute_exists(#pk)"),
+        )
+        if (!stateUpdated) throw GameNotFoundException(gameId)
+        table.put(
+            buildMap {
+                put("pk", s(partition(gameId)))
+                put("sk", s(textSk(pageNumber)))
+                put("pageNumber", n(pageNumber))
+                put("text", s(transcript))
+                printedPageNumber?.let { put("printedPageNumber", n(it)) }
+            },
         )
     }
 
-    /** Pages still lacking a transcript, so a retried run skips work already paid for. */
+    /** Pages still lacking a transcript, so a resumed run skips work already paid for. */
     fun findUntranscribedPageNumbers(gameId: UUID): List<Int> =
-        jdbc.queryForList(
-            """
-            SELECT page_number FROM game_page
-            WHERE game_id = :gameId AND $EMPTY_TRANSCRIPT
-            ORDER BY page_number
-            """.trimIndent(),
-            MapSqlParameterSource("gameId", gameId),
-            Int::class.java,
-        )
+        findPages(gameId).filterNot { it.transcribed }.map { it.pageNumber }
 
     /**
      * Discards every transcript so the pages are read again from the stored
      * images. Used when the transcription prompt improves — the resumable
      * pipeline would otherwise skip pages it has already read.
      */
-    fun clearTranscripts(gameId: UUID): Int =
-        jdbc.update(
-            "UPDATE game_page SET transcript = NULL, printed_page_number = NULL WHERE game_id = :gameId",
-            MapSqlParameterSource("gameId", gameId),
-        )
+    fun clearTranscripts(gameId: UUID): Int {
+        val pages = findPages(gameId)
+        pages.forEach { page ->
+            table.update(
+                partition(gameId), pageSk(page.pageNumber),
+                Update().set("transcribed", bool(false)).set("charCount", n(0)).remove("printedPageNumber"),
+            )
+        }
+        table.deleteAll(table.query(partition(gameId), TEXT, keysOnly = true))
+        return pages.count { it.transcribed }
+    }
 
-
-    fun countTranscribed(gameId: UUID): Int =
-        jdbc.queryForObject(
-            "SELECT count(*) FROM game_page WHERE game_id = :gameId AND $HAS_TRANSCRIPT",
-            MapSqlParameterSource("gameId", gameId),
-            Int::class.java,
-        ) ?: 0
+    fun countTranscribed(gameId: UUID): Int = findPages(gameId).count { it.transcribed }
 
     /**
      * Every transcribed page in upload order, with its printed page number. The
@@ -261,21 +266,16 @@ class GameRepository(private val jdbc: NamedParameterJdbcTemplate) {
      * [io.rulesassistant.bgra.service.PageOrder].
      */
     fun findTranscribedPages(gameId: UUID): List<RulebookPage> =
-        jdbc.query(
-            """
-            SELECT page_number, printed_page_number, transcript
-            FROM game_page
-            WHERE game_id = :gameId AND $HAS_TRANSCRIPT
-            ORDER BY page_number
-            """.trimIndent(),
-            MapSqlParameterSource("gameId", gameId),
-        ) { rs, _ ->
-            RulebookPage(
-                uploadNumber = rs.getInt("page_number"),
-                printedNumber = rs.getObject("printed_page_number") as Int?,
-                text = rs.getString("transcript"),
-            )
-        }
+        table.query(partition(gameId), TEXT)
+            .mapNotNull { item ->
+                val text = item.str("text")?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                RulebookPage(
+                    uploadNumber = item.int("pageNumber") ?: 0,
+                    printedNumber = item.int("printedPageNumber"),
+                    text = text,
+                )
+            }
+            .sortedBy { it.uploadNumber }
 
     /** The rulebook in book order, capped at [limitChars] of formatted text. */
     fun loadRulebookPages(gameId: UUID, limitChars: Int): List<RulebookPage> {

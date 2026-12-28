@@ -11,19 +11,19 @@ export default defineConfig({
   },
   server: {
     port: 5173,
-    // In development Vite serves the SPA and forwards API calls to the backend,
-    // so the frontend code can use same-origin relative URLs in every
-    // environment. In Docker nginx plays the same role.
+    // In development Vite serves the SPA and forwards API calls to the backend
+    // (the docker compose app on APP_PORT), so the frontend code can use
+    // same-origin relative URLs in every environment. In Docker and on AWS the
+    // backend serves the built SPA itself.
     proxy: {
       '/api': {
-        target: process.env.BACKEND_URL ?? 'http://localhost:8080',
+        target: process.env.BACKEND_URL ?? 'http://localhost:8081',
         changeOrigin: true,
       },
     },
   },
   build: {
     outDir: 'dist',
-    // Rulebook narration is fetched as binary; nothing here needs inlining.
     assetsInlineLimit: 4096,
   },
 })

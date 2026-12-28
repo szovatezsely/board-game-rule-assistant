@@ -3,6 +3,13 @@ import { computed, ref } from 'vue'
 import { ApiError, api } from '@/api/client'
 import type { GameDetail, GameSummary, ServiceStatus } from '@/api/types'
 import { isInProgress } from '@/api/types'
+import { resizeForUpload } from '@/utils/resizeImage'
+
+/** Pages shrunk and sent at the same time; more gains little and strains phones. */
+const UPLOAD_CONCURRENCY = 3
+
+/** Pages larger than this cannot be sent unshrunk (the server's per-page limit). */
+const MAX_RAW_PAGE_BYTES = 4 * 1024 * 1024
 
 /** How often an in-flight ingestion is re-checked. */
 const POLL_INTERVAL_MS = 2500
@@ -99,8 +106,50 @@ export const useGamesStore = defineStore('games', () => {
     }
   }
 
-  async function createGame(files: File[], title?: string): Promise<GameSummary> {
-    const created = await api.createGame(files, title)
+  /**
+   * Shrinks every page in the browser and uploads it on its own request, then
+   * creates the game. [onProgress] reports how many pages have been sent.
+   */
+  async function createGame(
+    files: File[],
+    title?: string,
+    onProgress?: (done: number, total: number) => void,
+  ): Promise<GameSummary> {
+    const { id } = await api.startUpload()
+    let done = 0
+    let next = 0
+    onProgress?.(0, files.length)
+
+    async function sendPage(index: number) {
+      const file = files[index]
+      let image: Blob
+      try {
+        image = await resizeForUpload(file)
+      } catch {
+        // The browser cannot decode it; the server may (and explains if not).
+        if (file.size > MAX_RAW_PAGE_BYTES) {
+          throw new ApiError(
+            `A(z) "${file.name}" képet a böngésző nem tudta feldolgozni, és túl nagy ahhoz, hogy átalakítás nélkül feltöltsük.`,
+            'INVALID_UPLOAD',
+            400,
+          )
+        }
+        image = file
+      }
+      await api.uploadPage(id, index + 1, image, file.name)
+      done++
+      onProgress?.(done, files.length)
+    }
+
+    async function worker() {
+      while (next < files.length) {
+        const index = next++
+        await sendPage(index)
+      }
+    }
+
+    await Promise.all(Array.from({ length: Math.min(UPLOAD_CONCURRENCY, files.length) }, worker))
+    const created = await api.finishUpload(id, files.length, title)
     // Insert immediately so the new card appears with its progress bar rather
     // than after the next poll tick.
     games.value = [created, ...games.value]
