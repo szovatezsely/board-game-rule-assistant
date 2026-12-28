@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref } from 'vue'
-import { api } from '@/api/client'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { ApiError, api } from '@/api/client'
 import { renderMarkdown } from '@/utils/markdown'
 
 const props = defineProps<{
@@ -12,11 +12,20 @@ const audio = ref<HTMLAudioElement | null>(null)
 const playing = ref(false)
 const preparing = ref(false)
 const errorMessage = ref<string | null>(null)
+const notice = ref<string | null>(null)
 const currentTime = ref(0)
 const duration = ref(0)
 const rate = ref(1)
 
+/** Time-limited link to the recording, once it exists. */
+const narrationUrl = ref<string | null>(null)
+let linkRefreshed = false
+let disposed = false
+
 const RATES = [0.85, 1, 1.15, 1.35]
+const POLL_INTERVAL_MS = 3000
+/** Longer than any recording takes; past this the run has evidently died. */
+const MAX_WAIT_MS = 16 * 60 * 1000
 
 const summaryHtml = computed(() => renderMarkdown(props.summary))
 
@@ -39,13 +48,41 @@ function formatTime(seconds: number): string {
   return `${mins}:${secs.toString().padStart(2, '0')}`
 }
 
+const sleep = (ms: number) => new Promise((resolve) => window.setTimeout(resolve, ms))
+
 /**
- * The first play triggers server-side synthesis, which takes as long as the
- * narration itself, so the button reports "preparing" until audio is actually
- * available. Later plays hit the server cache and start immediately.
+ * Asks for the recording and, when it has to be made first, waits for it.
+ * Recording runs on the server in the background and takes from under a
+ * minute (Gemini) to a few minutes (offline voice), so this polls.
+ */
+async function obtainNarration(): Promise<string> {
+  let narration = await api.requestNarration(props.gameId)
+  const started = Date.now()
+  while (narration.status === 'PENDING') {
+    if (disposed) throw new Error('cancelled')
+    if (Date.now() - started > MAX_WAIT_MS) {
+      throw new Error('A felolvasás elkészítése túl sokáig tart. Próbáld újra később.')
+    }
+    await sleep(POLL_INTERVAL_MS)
+    narration = await api.narration(props.gameId)
+  }
+  if (narration.status === 'READY' && narration.url) return narration.url
+  throw new Error(narration.errorMessage || 'A felolvasás nem készült el. Próbáld újra.')
+}
+
+function describe(e: unknown): string {
+  if (e instanceof ApiError || e instanceof Error) return e.message
+  return 'A felolvasás nem sikerült.'
+}
+
+/**
+ * The first play of a summary has the server record it, so the button
+ * reports "preparing" until audio is actually available. Later plays reuse the
+ * stored recording and start immediately.
  */
 async function toggle() {
   errorMessage.value = null
+  notice.value = null
   const element = audio.value
   if (!element) return
 
@@ -54,18 +91,31 @@ async function toggle() {
     return
   }
 
-  if (!element.src) {
+  if (!narrationUrl.value) {
     preparing.value = true
-    element.src = api.summaryAudioUrl(props.gameId)
+    try {
+      narrationUrl.value = await obtainNarration()
+      linkRefreshed = false
+      element.src = narrationUrl.value
+    } catch (e) {
+      preparing.value = false
+      if (!disposed) errorMessage.value = describe(e)
+      return
+    }
   }
 
   try {
     element.playbackRate = rate.value
     await element.play()
-  } catch {
+  } catch (e) {
     preparing.value = false
-    errorMessage.value =
-      'A felolvasás nem indult el. Előfordulhat, hogy a felolvasó szolgáltatás még dolgozik, próbáld újra néhány másodperc múlva.'
+    if (e instanceof DOMException && e.name === 'NotAllowedError') {
+      // The recording took long enough that the browser no longer counts this
+      // as a response to the tap; one more tap plays it.
+      notice.value = 'A felolvasás elkészült. Nyomd meg a lejátszás gombot.'
+    } else {
+      errorMessage.value = 'A felolvasás nem indult el. Próbáld újra néhány másodperc múlva.'
+    }
   }
 }
 
@@ -94,14 +144,48 @@ function onLoaded() {
   duration.value = audio.value?.duration ?? 0
 }
 
-function onError() {
+/**
+ * The link to the recording is only valid for a while. When it has expired,
+ * a fresh one is fetched once and playback resumes where it was.
+ */
+async function onError() {
+  const element = audio.value
   preparing.value = false
   playing.value = false
-  errorMessage.value =
-    'A hangfájl nem érhető el. Ellenőrizd, hogy fut-e a felolvasó (tts) szolgáltatás.'
+  if (element && narrationUrl.value && !linkRefreshed) {
+    linkRefreshed = true
+    const position = element.currentTime
+    try {
+      const narration = await api.requestNarration(props.gameId)
+      if (narration.status === 'READY' && narration.url) {
+        narrationUrl.value = narration.url
+        element.src = narration.url
+        element.currentTime = position
+        return
+      }
+    } catch {
+      // Fall through to the message below.
+    }
+  }
+  narrationUrl.value = null
+  errorMessage.value = 'A hangfájl nem érhető el. Nyomd meg újra a lejátszás gombot.'
 }
 
-onBeforeUnmount(() => audio.value?.pause())
+// A rewritten summary gets a new recording.
+watch(
+  () => props.summary,
+  () => {
+    audio.value?.pause()
+    narrationUrl.value = null
+    duration.value = 0
+    currentTime.value = 0
+  },
+)
+
+onBeforeUnmount(() => {
+  disposed = true
+  audio.value?.pause()
+})
 </script>
 
 <template>
@@ -130,7 +214,7 @@ onBeforeUnmount(() => audio.value?.pause())
 
       <div class="player__body">
         <div class="player__status">
-          <span v-if="preparing">Hang előkészítése… ez az első alkalommal eltarthat egy percig.</span>
+          <span v-if="preparing">Hang előkészítése… az első alkalommal ez néhány percig is eltarthat.</span>
           <span v-else-if="playing">Felolvasás folyamatban</span>
           <span v-else-if="duration">Felolvasás szüneteltetve</span>
           <span v-else>Hallgasd meg a szabályok összefoglalóját magyar hanggal</span>
@@ -182,6 +266,9 @@ onBeforeUnmount(() => audio.value?.pause())
 
     <p v-if="errorMessage" class="alert alert--error summary__error">
       {{ errorMessage }}
+    </p>
+    <p v-else-if="notice" class="alert alert--info summary__error">
+      {{ notice }}
     </p>
 
     <article

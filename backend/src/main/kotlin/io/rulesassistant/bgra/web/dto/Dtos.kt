@@ -3,6 +3,7 @@ package io.rulesassistant.bgra.web.dto
 import io.rulesassistant.bgra.domain.ChatMessage
 import io.rulesassistant.bgra.domain.Game
 import io.rulesassistant.bgra.domain.GameStatus
+import io.rulesassistant.bgra.service.NarrationStatus
 import java.time.Instant
 import java.util.UUID
 
@@ -30,7 +31,7 @@ data class GameSummaryResponse(
             pageCount = game.pageCount,
             pagesProcessed = game.pagesProcessed,
             progressPercent = progressOf(game),
-            hasSummary = !game.summary.isNullOrBlank(),
+            hasSummary = game.hasSummary,
             hasCover = game.hasCover,
             createdAt = game.createdAt,
         )
@@ -112,6 +113,30 @@ data class ChatMessageResponse(
 }
 
 data class AskRequest(val question: String = "")
+
+data class UploadResponse(val id: UUID)
+
+data class CreateGameRequest(
+    val uploadId: UUID,
+    val pageCount: Int = 0,
+    val title: String? = null,
+)
+
+/** The narration as the player sees it: `READY` with a link, `PENDING` while recording, or `MISSING`. */
+data class NarrationResponse(
+    val status: String,
+    val url: String? = null,
+    val engine: String? = null,
+    val errorMessage: String? = null,
+) {
+    companion object {
+        fun from(status: NarrationStatus) = when (status) {
+            is NarrationStatus.Ready -> NarrationResponse("READY", url = status.url, engine = status.engine)
+            NarrationStatus.Pending -> NarrationResponse("PENDING")
+            is NarrationStatus.Missing -> NarrationResponse("MISSING", errorMessage = status.errorMessage)
+        }
+    }
+}
 
 data class ErrorResponse(val message: String, val code: String)
 

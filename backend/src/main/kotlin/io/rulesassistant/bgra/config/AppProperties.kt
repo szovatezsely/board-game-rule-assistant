@@ -138,11 +138,92 @@ data class GeminiProperties(
 
 @ConfigurationProperties(prefix = "tts")
 data class TtsProperties(
+    /**
+     * `http` calls the TTS container (local development); `lambda` invokes the
+     * TTS Lambda function, which writes the recording straight to S3.
+     */
+    val mode: String = "http",
     val baseUrl: String = "http://tts:8200",
-    val timeout: Duration = Duration.ofMinutes(5),
+    /** Name of the TTS Lambda function when [mode] is `lambda`. */
+    val functionName: String = "",
+    val timeout: Duration = Duration.ofMinutes(14),
     /** >1.0 slows the voice down, which measurably helps comprehension of rules text. */
     val lengthScale: Double = 1.06,
+    /** Gemini TTS model; used whenever a Gemini key is set and its daily quota is not spent. */
+    val geminiModel: String = "gemini-3.8-flash-tts",
+    /** One of Gemini's prebuilt voices. */
+    val geminiVoice: String = "Kore",
+    /** The offline Piper voice, part of the recording's cache key. */
+    val piperVoice: String = "hu_HU-anna-medium.onnx",
 )
+
+/**
+ * Where games live: one DynamoDB table for the structured data and one S3
+ * bucket for page images, covers and narration. Locally both are emulated
+ * (DynamoDB Local and MinIO) through the endpoint overrides.
+ */
+@ConfigurationProperties(prefix = "storage")
+data class StorageProperties(
+    val table: String = "rulebook-assistant",
+    val bucket: String = "rulebook-assistant",
+    /** Blank uses the region of the environment (AWS_REGION on Lambda). */
+    val region: String = "",
+    /** Local DynamoDB endpoint; blank means the real service. */
+    val dynamodbEndpoint: String = "",
+    /** S3 endpoint the backend talks to; blank means the real service. */
+    val s3Endpoint: String = "",
+    /**
+     * S3 endpoint the *browser* reaches, used to sign narration links. Locally
+     * the backend talks to `minio:9000` but the browser to `localhost:9000`.
+     */
+    val s3PublicEndpoint: String = "",
+    /** Creates the table and bucket at startup if they are missing (local development only). */
+    val createIfMissing: Boolean = false,
+    /** How long a signed narration link stays valid. */
+    val audioLinkLifetime: Duration = Duration.ofHours(1),
+)
+
+/**
+ * Background work: ingestion and narration run outside the HTTP request that
+ * asked for them. On Lambda that means an asynchronous invocation of the
+ * function itself; locally, a single background thread.
+ */
+@ConfigurationProperties(prefix = "worker")
+data class WorkerProperties(
+    /** `local` or `lambda`. */
+    val mode: String = "local",
+    /** The function to invoke in `lambda` mode; defaults to the running function. */
+    val functionName: String = "",
+    /** Alias or version to invoke; the alias keeps background runs on SnapStart. */
+    val qualifier: String = "",
+    /**
+     * Page transcription stops starting new pages after this long and hands the
+     * rest to a fresh run, comfortably inside Lambda's 15-minute ceiling.
+     */
+    val runSoftLimit: Duration = Duration.ofMinutes(11),
+    /** The hard end of a run (Lambda's timeout minus a safety margin). */
+    val runHardLimit: Duration = Duration.ofMinutes(14),
+    /** The summary is only started with at least this much of the run left. */
+    val summaryReserve: Duration = Duration.ofMinutes(10),
+    /**
+     * A game in progress that has not moved for this long is reported as
+     * interrupted, so the UI offers a retry instead of spinning forever.
+     * Longer than a whole run, so a slow but live run is never cut off.
+     */
+    val stallAfter: Duration = Duration.ofMinutes(20),
+)
+
+/**
+ * The single shared password in front of the app. Blank disables the login,
+ * which is only acceptable on a local machine; the AWS deployment requires one.
+ */
+@ConfigurationProperties(prefix = "auth")
+data class AuthProperties(
+    val password: String = "",
+    val sessionLifetime: Duration = Duration.ofDays(30),
+) {
+    val enabled: Boolean get() = password.isNotBlank()
+}
 
 @ConfigurationProperties(prefix = "ingestion")
 data class IngestionProperties(

@@ -30,6 +30,28 @@ class ImagePreprocessor(private val properties: IngestionProperties) {
     fun prepareForVision(original: ByteArray): ByteArray =
         resize(original, properties.maxImageEdge, properties.jpegQuality, "vision")
 
+    /**
+     * Returns a page ready for the vision model. The browser normally shrinks
+     * pages before uploading them, and such a page is kept byte for byte:
+     * re-encoding would only add a second generation of JPEG artefacts to the
+     * text. Anything else — too large, a PNG, or a photo that still relies on
+     * its EXIF orientation flag — goes through [prepareForVision].
+     */
+    fun normaliseForVision(bytes: ByteArray): ByteArray {
+        val image = decode(bytes)
+            ?: throw UnsupportedImageException("A kép nem olvasható. Támogatott formátumok: JPG és PNG.")
+        val isJpeg = bytes.size > 2 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte()
+        val fits = max(image.width, image.height) <= properties.maxImageEdge
+        return if (isJpeg && fits && !hasExif(bytes)) bytes else prepareForVision(bytes)
+    }
+
+    /** True when the JPEG carries an EXIF block, which may hold an orientation flag. */
+    private fun hasExif(bytes: ByteArray): Boolean {
+        val marker = "Exif".toByteArray()
+        val limit = minOf(bytes.size, 65_536) - marker.size
+        return (0 until limit).any { i -> marker.indices.all { bytes[i + it] == marker[it] } }
+    }
+
     /** Small JPEG used as the library card cover. */
     fun createThumbnail(original: ByteArray): ByteArray =
         resize(original, properties.thumbnailEdge, 0.75, "thumbnail")

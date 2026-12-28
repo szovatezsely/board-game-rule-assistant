@@ -3,12 +3,15 @@ import type {
   ChatMessage,
   GameDetail,
   GameSummary,
+  Narration,
   ServiceStatus,
+  Session,
 } from './types'
 
 /**
- * Same-origin API base. Vite proxies `/api` in development and nginx does the
- * same in Docker, so no environment-specific host ever has to be configured.
+ * Same-origin API base. Vite proxies `/api` in development, and deployed the
+ * backend serves the frontend itself, so no environment-specific host ever has
+ * to be configured.
  */
 const BASE = '/api'
 
@@ -38,23 +41,45 @@ async function toApiError(response: Response): Promise<ApiError> {
   )
 }
 
+/** Called when the session has expired, so the app can show the login page. */
+let onUnauthorized: (() => void) | null = null
+
+export function setUnauthorizedHandler(handler: () => void) {
+  onUnauthorized = handler
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   let response: Response
   try {
-    response = await fetch(`${BASE}${path}`, init)
+    response = await fetch(`${BASE}${path}`, { credentials: 'same-origin', ...init })
   } catch {
     throw new ApiError(
-      'A kiszolgáló nem érhető el. Ellenőrizd, hogy fut-e az alkalmazás.',
+      'A kiszolgáló nem érhető el. Ellenőrizd az internetkapcsolatot, majd próbáld újra.',
       'NETWORK_ERROR',
       0,
     )
   }
-  if (!response.ok) throw await toApiError(response)
+  if (!response.ok) {
+    const error = await toApiError(response)
+    if (error.code === 'AUTH_REQUIRED') onUnauthorized?.()
+    throw error
+  }
   if (response.status === 204) return undefined as T
   return (await response.json()) as T
 }
 
 export const api = {
+  session: () => request<Session>('/auth/session'),
+
+  login: (password: string) =>
+    request<Session>('/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password }),
+    }),
+
+  logout: () => request<Session>('/auth/logout', { method: 'POST' }),
+
   status: () => request<ServiceStatus>('/status'),
 
   listGames: () => request<GameSummary[]>('/games'),
@@ -62,15 +87,29 @@ export const api = {
   getGame: (id: string) => request<GameDetail>(`/games/${id}`),
 
   /**
-   * Uploads rulebook pages. `title` is optional — when omitted, the backend
-   * reads the game's name off the pages itself.
+   * A rulebook is uploaded in three steps, one page per request, because the
+   * server accepts at most a few megabytes per request: start an upload, send
+   * every page, then finish it, which creates the game.
    */
-  createGame: (files: File[], title?: string) => {
-    const form = new FormData()
-    files.forEach((file) => form.append('files', file))
-    if (title?.trim()) form.append('title', title.trim())
-    return request<GameSummary>('/games', { method: 'POST', body: form })
-  },
+  startUpload: () => request<{ id: string }>('/uploads', { method: 'POST' }),
+
+  uploadPage: (uploadId: string, pageNumber: number, image: Blob, fileName: string) =>
+    request<void>(`/uploads/${uploadId}/pages/${pageNumber}`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': image.type || 'image/jpeg',
+        'X-File-Name': encodeURIComponent(fileName),
+      },
+      body: image,
+    }),
+
+  /** `title` is optional — when omitted, the backend reads the game's name off the pages itself. */
+  finishUpload: (uploadId: string, pageCount: number, title?: string) =>
+    request<GameSummary>('/games', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ uploadId, pageCount, title: title?.trim() || null }),
+    }),
 
   retry: (id: string) => request<GameSummary>(`/games/${id}/retry`, { method: "POST" }),
 
@@ -95,9 +134,13 @@ export const api = {
 
   coverUrl: (id: string) => `${BASE}/games/${id}/cover`,
 
+  /** Where the narration stands, without starting anything. Polled while it is recorded. */
+  narration: (id: string) => request<Narration>(`/games/${id}/summary/audio`),
+
   /**
-   * The narration endpoint. The audio element streams from this URL directly;
-   * the first request triggers synthesis, later ones hit the server-side cache.
+   * Returns a link to the narration when it exists for the current summary,
+   * and otherwise starts recording it in the background (status `PENDING`).
    */
-  summaryAudioUrl: (id: string) => `${BASE}/games/${id}/summary/audio`,
+  requestNarration: (id: string) =>
+    request<Narration>(`/games/${id}/summary/audio`, { method: 'POST' }),
 }

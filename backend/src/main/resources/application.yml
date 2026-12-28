@@ -2,24 +2,6 @@ spring:
   application:
     name: board-game-rule-assistant
 
-  datasource:
-    url: ${DATABASE_URL:jdbc:postgresql://localhost:5432/boardgames}
-    username: ${DATABASE_USER:boardgames}
-    password: ${DATABASE_PASSWORD:boardgames}
-    hikari:
-      maximum-pool-size: 10
-
-  flyway:
-    enabled: true
-    locations: classpath:db/migration
-
-  servlet:
-    multipart:
-      # A phone photo of a rulebook page is comfortably under 25 MB; the request
-      # cap allows a whole 40-page rulebook in a single upload.
-      max-file-size: 25MB
-      max-request-size: 400MB
-
   jackson:
     default-property-inclusion: non_null
     serialization:
@@ -29,9 +11,20 @@ spring:
     problemdetails:
       enabled: false
 
+  web:
+    resources:
+      # The built frontend is served by SpaConfig, with its own caching rules.
+      add-mappings: false
+
+  main:
+    banner-mode: off
+
+app:
+  # Directory holding the built Vue app; blank serves the API only (Vite dev server).
+  static-dir: ${STATIC_DIR:}
+
 server:
   port: 8080
-  # Rulebook uploads are large and slow on domestic upstream connections.
   tomcat:
     connection-timeout: 120s
   compression:
@@ -50,6 +43,11 @@ management:
     health:
       probes:
         enabled: true
+  health:
+    # Nothing is stored on local disk, and on Lambda the code folder is read-only with 0 bytes free,
+    # which this check would report as DOWN (and the Lambda Web Adapter would never see the app ready).
+    diskspace:
+      enabled: false
 
 groq:
   # No default: an unset key must fail loudly rather than silently call nothing.
@@ -90,9 +88,34 @@ gemini:
   models: ${GEMINI_MODELS:gemini-3.8-flash,gemini-3.5-flash}
 
 tts:
+  # http: the TTS container (local); lambda: the TTS Lambda function (AWS).
+  mode: ${TTS_MODE:http}
   base-url: ${TTS_BASE_URL:http://localhost:8200}
-  timeout: 5m
+  function-name: ${TTS_FUNCTION_NAME:}
+  timeout: 14m
   length-scale: ${TTS_LENGTH_SCALE:1.06}
+  gemini-model: ${GEMINI_TTS_MODEL:gemini-3.8-flash-tts}
+  gemini-voice: ${GEMINI_TTS_VOICE:Kore}
+
+storage:
+  table: ${STORAGE_TABLE:rulebook-assistant}
+  bucket: ${STORAGE_BUCKET:rulebook-assistant}
+  region: ${STORAGE_REGION:}
+  # Local emulators; blank on AWS.
+  dynamodb-endpoint: ${STORAGE_DYNAMODB_ENDPOINT:}
+  s3-endpoint: ${STORAGE_S3_ENDPOINT:}
+  s3-public-endpoint: ${STORAGE_S3_PUBLIC_ENDPOINT:}
+  create-if-missing: ${STORAGE_CREATE_IF_MISSING:false}
+
+worker:
+  # local: a background thread; lambda: an asynchronous invocation of this function.
+  mode: ${WORKER_MODE:local}
+  function-name: ${WORKER_FUNCTION_NAME:}
+  qualifier: ${WORKER_QUALIFIER:}
+
+auth:
+  # Blank disables the login (local use only). Required on AWS.
+  password: ${APP_PASSWORD:}
 
 ingestion:
   max-image-edge: ${INGESTION_MAX_IMAGE_EDGE:1600}

@@ -22,6 +22,20 @@ import '@fontsource/roboto-slab/latin-ext-400.css'
 import './assets/styles/main.css'
 
 import App from './App.vue'
+import { setUnauthorizedHandler } from './api/client'
 import { router } from './router'
+import { useSessionStore } from './stores/session'
 
-createApp(App).use(createPinia()).use(router).mount('#app')
+const app = createApp(App).use(createPinia()).use(router)
+
+// A session that expires mid-use sends the user back to the login page, and
+// back to where they were after logging in again.
+setUnauthorizedHandler(() => {
+  useSessionStore().expire()
+  const current = router.currentRoute.value
+  if (current.name !== 'login') {
+    void router.push({ name: 'login', query: current.fullPath !== '/' ? { vissza: current.fullPath } : {} })
+  }
+})
+
+app.mount('#app')

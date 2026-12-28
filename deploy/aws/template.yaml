@@ -1,0 +1,336 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Board game rulebook assistant on AWS always-free services: the Spring Boot app (API and built Vue
+  frontend) on Lambda through the Lambda Web Adapter, behind CloudFront; the Gemini/Piper voice as a
+  Python Lambda; DynamoDB (provisioned, inside the free allowance) and a private S3 bucket for data.
+  Deployed by deploy/aws/deploy.sh.
+
+Parameters:
+  CodeBucket:
+    Type: String
+    Description: S3 bucket holding the Lambda packages.
+  ApiCodeKey:
+    Type: String
+    Description: S3 key of the app package.
+  ApiCodeVersion:
+    Type: String
+    Description: S3 object version of the app package (a new version publishes a new Lambda version).
+  ConfigHash:
+    Type: String
+    Default: ''
+    Description: >
+      Fingerprint of the settings and this template, so a change in either (a new password, say)
+      publishes a new version even when the package is the same.
+  TtsCodeKey:
+    Type: String
+    Description: S3 key of the TTS package.
+  TtsCodeVersion:
+    Type: String
+    Description: S3 object version of the TTS package.
+  AppSettings:
+    Type: String
+    NoEcho: true
+    Description: >
+      JSON object of app settings from .env (API keys, password, model choices), handed to Spring Boot
+      as SPRING_APPLICATION_JSON.
+  GeminiApiKey:
+    Type: String
+    NoEcho: true
+    Default: ''
+    Description: Gemini key for the narration voice; empty means the offline Piper voice only.
+  GeminiTtsModel:
+    Type: String
+    Default: gemini-3.8-flash-tts
+  TableReadCapacity:
+    Type: Number
+    Default: 20
+    Description: Provisioned reads; all tables of the account share 25 free units.
+  TableWriteCapacity:
+    Type: Number
+    Default: 20
+    Description: Provisioned writes; all tables of the account share 25 free units.
+
+Resources:
+  # ------------------------------------------------------------------ data
+
+  # Provisioned capacity: on-demand mode is not part of the always-free tier.
+  Table:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PROVISIONED
+      ProvisionedThroughput:
+        ReadCapacityUnits: !Ref TableReadCapacity
+        WriteCapacityUnits: !Ref TableWriteCapacity
+      AttributeDefinitions:
+        - { AttributeName: pk, AttributeType: S }
+        - { AttributeName: sk, AttributeType: S }
+      KeySchema:
+        - { AttributeName: pk, KeyType: HASH }
+        - { AttributeName: sk, KeyType: RANGE }
+
+  # Page images, cover thumbnails and narration MP3s. Private; the browser
+  # fetches narration through short-lived signed links.
+  DataBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      OwnershipControls:
+        Rules: [{ ObjectOwnership: BucketOwnerEnforced }]
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      LifecycleConfiguration:
+        Rules:
+          - Id: abort-incomplete-uploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload: { DaysAfterInitiation: 1 }
+
+  # ------------------------------------------------------------------- app
+
+  ApiRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: app-data
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:Query
+                  - dynamodb:BatchWriteItem
+                  - dynamodb:DescribeTable
+                Resource: !GetAtt Table.Arn
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:DeleteObject]
+                Resource: !Sub ${DataBucket.Arn}/*
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt DataBucket.Arn
+              # Background runs invoke the function itself; narration invokes the TTS function.
+              # Written as names, not references, to avoid a dependency cycle with the functions.
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource:
+                  - !Sub arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${AWS::StackName}
+                  - !Sub arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${AWS::StackName}:*
+                  - !Sub arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${AWS::StackName}-tts
+
+  ApiLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${AWS::StackName}
+      RetentionInDays: 7
+
+  ApiFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Ref AWS::StackName
+      Description: Board game rulebook assistant (API + static frontend + background runs)
+      Runtime: java21
+      Architectures: [arm64]
+      Handler: run.sh
+      # More memory also means more CPU, which shortens the JVM start; usage stays far below the free tier.
+      MemorySize: 2048
+      # Background runs hand over to a fresh run after ~11 minutes; this is Lambda's ceiling.
+      Timeout: 900
+      Role: !GetAtt ApiRole.Arn
+      # The JVM start happens once, when a version is published; later cold starts restore a snapshot.
+      SnapStart:
+        ApplyOn: PublishedVersions
+      Code:
+        S3Bucket: !Ref CodeBucket
+        S3Key: !Ref ApiCodeKey
+        S3ObjectVersion: !Ref ApiCodeVersion
+      Layers:
+        - !Sub arn:${AWS::Partition}:lambda:${AWS::Region}:753240598075:layer:LambdaAdapterLayerArm64:30
+      LoggingConfig:
+        LogGroup: !Ref ApiLogGroup
+      Environment:
+        Variables:
+          AWS_LAMBDA_EXEC_WRAPPER: /opt/bootstrap
+          AWS_LWA_PORT: '8080'
+          AWS_LWA_READINESS_CHECK_PATH: /actuator/health
+          # Background runs (asynchronous self-invocations) arrive here.
+          AWS_LWA_PASS_THROUGH_PATH: /events
+          STATIC_DIR: /var/task/static
+          STORAGE_TABLE: !Ref Table
+          STORAGE_BUCKET: !Ref DataBucket
+          WORKER_MODE: lambda
+          WORKER_QUALIFIER: live
+          TTS_MODE: lambda
+          TTS_FUNCTION_NAME: !Ref TtsFunction
+          SPRING_APPLICATION_JSON: !Ref AppSettings
+
+  # SnapStart applies to published versions, so the URL and background runs use this alias.
+  # A version is a frozen copy of the code and settings: a new package or new settings change
+  # the description, which publishes a new version.
+  ApiVersion:
+    Type: AWS::Lambda::Version
+    Properties:
+      FunctionName: !Ref ApiFunction
+      Description: !Sub package ${ApiCodeVersion}, config ${ConfigHash}
+
+  ApiAlias:
+    Type: AWS::Lambda::Alias
+    Properties:
+      FunctionName: !Ref ApiFunction
+      FunctionVersion: !GetAtt ApiVersion.Version
+      Name: live
+
+  # A failed background run is recorded on the game and retried by the user, never by Lambda:
+  # an automatic retry would redo (and pay for) work a second time.
+  ApiAsyncConfig:
+    Type: AWS::Lambda::EventInvokeConfig
+    Properties:
+      FunctionName: !Ref ApiFunction
+      Qualifier: live
+      MaximumRetryAttempts: 0
+      MaximumEventAgeInSeconds: 3600
+    DependsOn: ApiAlias
+
+  FunctionUrl:
+    Type: AWS::Lambda::Url
+    Properties:
+      TargetFunctionArn: !Ref ApiFunction
+      Qualifier: live
+      AuthType: NONE
+    DependsOn: ApiAlias
+
+  # A public (AuthType NONE) function URL needs both permissions; the second only applies to URL calls.
+  # The app itself requires the password for everything under /api.
+  FunctionUrlPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref ApiAlias
+      Action: lambda:InvokeFunctionUrl
+      Principal: '*'
+      FunctionUrlAuthType: NONE
+
+  FunctionInvokeViaUrlPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref ApiAlias
+      Action: lambda:InvokeFunction
+      Principal: '*'
+      InvokedViaFunctionUrl: true
+
+  # ------------------------------------------------------------------- tts
+
+  TtsRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: write-narration
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub ${DataBucket.Arn}/audio/*
+
+  TtsLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${AWS::StackName}-tts
+      RetentionInDays: 7
+
+  # x86_64 so the exact package can be tested locally in the Lambda base image.
+  TtsFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-tts
+      Description: Hungarian narration (Gemini TTS, offline Piper as fallback) to MP3 in S3
+      Runtime: python3.12
+      Architectures: [x86_64]
+      Handler: lambda_function.handler
+      # Piper is CPU-bound; memory buys CPU. A five-minute summary takes about two minutes.
+      MemorySize: 2048
+      Timeout: 840
+      Role: !GetAtt TtsRole.Arn
+      Code:
+        S3Bucket: !Ref CodeBucket
+        S3Key: !Ref TtsCodeKey
+        S3ObjectVersion: !Ref TtsCodeVersion
+      LoggingConfig:
+        LogGroup: !Ref TtsLogGroup
+      Environment:
+        Variables:
+          PIPER_MODEL: /var/task/models/hu_HU-anna-medium.onnx
+          GEMINI_API_KEY: !Ref GeminiApiKey
+          GEMINI_TTS_MODEL: !Ref GeminiTtsModel
+
+  # ------------------------------------------------------------------- cdn
+
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: !Ref AWS::StackName
+        HttpVersion: http2and3
+        PriceClass: PriceClass_100
+        Origins:
+          - Id: lambda
+            # https://<id>.lambda-url.<region>.on.aws/ -> <id>.lambda-url.<region>.on.aws
+            DomainName: !Select [2, !Split ['/', !GetAtt FunctionUrl.FunctionUrl]]
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols: [TLSv1.2]
+              # The most CloudFront allows without a quota increase; chat answers fit comfortably.
+              OriginReadTimeout: 60
+        # Frontend files: cached at the edge, honouring the Cache-Control headers the app sets
+        # (hashed assets for a year, index.html revalidated). Only GET/HEAD, so the internal
+        # /events path cannot be reached through CloudFront.
+        DefaultCacheBehavior:
+          TargetOriginId: lambda
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD]
+          Compress: true
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6 # Managed-CachingOptimized
+        CacheBehaviors:
+          # API: never cached; forwards cookies, query strings and the body but not the Host
+          # header, which the function URL needs to be its own.
+          - PathPattern: /api/*
+            TargetOriginId: lambda
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
+            Compress: true
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad # Managed-CachingDisabled
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac # Managed-AllViewerExceptHostHeader
+
+Outputs:
+  Url:
+    Description: The app's address.
+    Value: !Sub https://${Distribution.DomainName}
+  FunctionUrl:
+    Description: Direct Lambda function URL (bypasses CloudFront; for troubleshooting).
+    Value: !GetAtt FunctionUrl.FunctionUrl
+  Table:
+    Value: !Ref Table
+  Bucket:
+    Value: !Ref DataBucket

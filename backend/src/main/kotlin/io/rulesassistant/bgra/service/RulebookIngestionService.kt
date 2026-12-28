@@ -1,14 +1,19 @@
 package io.rulesassistant.bgra.service
 
 import io.rulesassistant.bgra.config.IngestionProperties
+import io.rulesassistant.bgra.config.WorkerProperties
 import io.rulesassistant.bgra.domain.GameStatus
 import io.rulesassistant.bgra.gemini.GeminiClient
 import io.rulesassistant.bgra.groq.GroqClient
 import io.rulesassistant.bgra.groq.GroqRequestTooLargeException
 import io.rulesassistant.bgra.repository.GameRepository
+import io.rulesassistant.bgra.storage.BlobStore
+import io.rulesassistant.bgra.worker.BackgroundWork
+import io.rulesassistant.bgra.worker.Job
+import io.rulesassistant.bgra.worker.RunClock
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Qualifier
-import org.springframework.scheduling.annotation.Async
+import org.springframework.context.annotation.Lazy
 import org.springframework.stereotype.Service
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
@@ -19,9 +24,13 @@ import java.util.concurrent.atomic.AtomicBoolean
 /**
  * Turns a pile of uploaded page photos into a searchable, summarised rulebook.
  *
- * Runs on the single-threaded `ingestionExecutor`, so rulebooks are processed
- * one at a time: Groq's free tier meters each model per organisation, and two
- * rulebooks transcribing at once would only share the same allowance.
+ * Runs in background runs (see [io.rulesassistant.bgra.worker.WorkDispatcher]):
+ * an asynchronous invocation of the function itself on AWS, a single
+ * background thread locally. A run that has worked for about eleven minutes
+ * stops starting new pages and hands the rest over to a fresh run, because
+ * Lambda ends every invocation after fifteen. Groq's free tier meters each
+ * model per organisation, so one rulebook is read page by page, paced by the
+ * rate-limit headers, rather than in parallel.
  *
  * With a Gemini key, the summary is written by Gemini in one call once all
  * pages are read. Without one (or when Gemini is unavailable), the Groq path is
@@ -32,46 +41,69 @@ import java.util.concurrent.atomic.AtomicBoolean
  *
  * The pipeline is resumable. Every page transcript is committed as soon as it
  * arrives, and [transcribePages] only asks for pages that are still missing, so
- * a retry after a failure never re-pays for transcription already done.
+ * a retry after a failure — or the next run after a hand-over — never re-pays
+ * for transcription already done.
  */
 @Service
 class RulebookIngestionService(
     private val games: GameRepository,
+    private val blobs: BlobStore,
     private val groq: GroqClient,
     private val gemini: GeminiClient,
     private val properties: IngestionProperties,
+    private val workerProperties: WorkerProperties,
+    @Lazy private val background: BackgroundWork,
     @Qualifier("summaryExecutor") private val summaryExecutor: Executor,
 ) {
     private val log = LoggerFactory.getLogger(javaClass)
 
-    @Async("ingestionExecutor")
-    fun ingestAsync(gameId: UUID, inferTitle: Boolean) {
+    /** Whether a run finished the rulebook or ran out of time and must be continued. */
+    private enum class Outcome { DONE, CONTINUE }
+
+    /** Entry point of a background run. */
+    fun run(job: Job) {
+        val gameId = job.gameId
+        if (!games.claimRun(gameId, job.runId)) {
+            // A duplicate delivery, or a run made obsolete by a retry or delete.
+            log.info("Run {} for game {} is not current; nothing to do", job.runId, gameId)
+            return
+        }
         try {
-            ingest(gameId, inferTitle)
+            when (ingest(gameId, job.inferTitle, job.runId, RunClock(workerProperties))) {
+                Outcome.DONE -> games.clearRun(gameId)
+                Outcome.CONTINUE -> {
+                    log.info("Run {} for game {} is out of time; continuing in a new run", job.runId, gameId)
+                    background.startIngestion(gameId, job.inferTitle)
+                }
+            }
+        } catch (e: GameNotFoundException) {
+            log.info("Game {} was deleted during ingestion", gameId)
         } catch (e: Exception) {
-            // Async means nobody is waiting to catch this, so the failure has to
-            // land in the database or the UI would spin forever.
+            // Nobody is waiting to catch this, so the failure has to land in the
+            // database or the UI would spin forever.
             val cause = (e as? CompletionException)?.cause ?: e
             log.error("Ingestion failed for game {}", gameId, cause)
-            games.updateStatus(
-                id = gameId,
-                status = GameStatus.FAILED,
-                detail = null,
-                errorMessage = cause.message ?: "Ismeretlen hiba a feldolgozás során.",
-            )
+            try {
+                games.updateStatus(
+                    id = gameId,
+                    status = GameStatus.FAILED,
+                    detail = null,
+                    errorMessage = cause.message ?: "Ismeretlen hiba a feldolgozás során.",
+                )
+                games.clearRun(gameId)
+            } catch (_: GameNotFoundException) {
+                // Deleted while failing; nothing left to report on.
+            }
         }
     }
 
-    private fun ingest(gameId: UUID, inferTitle: Boolean) {
-        val game = games.findById(gameId) ?: run {
-            log.warn("Game {} vanished before ingestion started", gameId)
-            return
-        }
-        log.info("Starting ingestion of '{}' ({} pages)", game.title, game.pageCount)
+    private fun ingest(gameId: UUID, inferTitle: Boolean, runId: String, clock: RunClock): Outcome {
+        val game = games.findById(gameId) ?: throw GameNotFoundException(gameId)
+        log.info("Ingesting '{}' ({} pages)", game.title, game.pageCount)
 
         val notes = NotesPipeline()
         try {
-            transcribePages(gameId, game.pageCount, notes)
+            if (!transcribePages(gameId, game.pageCount, notes, runId, clock)) return Outcome.CONTINUE
 
             val pages = games.loadRulebookPages(gameId, properties.maxContextChars)
             if (pages.isEmpty()) {
@@ -80,6 +112,9 @@ class RulebookIngestionService(
                         "Ellenőrizd, hogy a képek élesek és jól megvilágítottak-e.",
                 )
             }
+            // The summary can take several minutes; it gets a run of its own
+            // rather than being cut off by the end of this one.
+            if (!clock.hasRoomForSummary()) return Outcome.CONTINUE
             logOrder(game.title, pages)
 
             if (inferTitle) {
@@ -92,6 +127,7 @@ class RulebookIngestionService(
             games.updateSummary(gameId, summary)
             games.updateStatus(gameId, GameStatus.READY, null)
             log.info("Ingestion of '{}' complete ({} characters of summary)", title, summary.length)
+            return Outcome.DONE
         } finally {
             notes.abandon()
         }
@@ -255,45 +291,63 @@ class RulebookIngestionService(
         }
     }
 
-    private fun transcribePages(gameId: UUID, totalPages: Int, notes: NotesPipeline) {
+    /**
+     * Reads every page that has no transcript yet. Returns false when the run
+     * is out of time (or no longer the current run) before all pages are read.
+     */
+    private fun transcribePages(
+        gameId: UUID,
+        totalPages: Int,
+        notes: NotesPipeline,
+        runId: String,
+        clock: RunClock,
+    ): Boolean {
         // Pages read on an earlier attempt still feed the summary pipeline.
         games.findTranscribedPages(gameId).forEach(notes::offer)
 
         val pending = games.findUntranscribedPageNumbers(gameId)
         if (pending.isEmpty()) {
             log.info("All {} pages of game {} already transcribed, skipping", totalPages, gameId)
-            return
+            return true
         }
 
         games.updateStatus(gameId, GameStatus.TRANSCRIBING, "Oldalak beolvasása")
         log.info("Transcribing {} of {} pages for game {}", pending.size, totalPages, gameId)
 
-        pending.forEach { pageNumber ->
-            val page = games.findPageImage(gameId, pageNumber)
-            if (page == null) {
+        var processed = totalPages - pending.size
+        for (pageNumber in pending) {
+            if (clock.pastSoftLimit()) return false
+            if (!games.isCurrentRun(gameId, runId)) {
+                log.info("Run {} for game {} was superseded; stopping", runId, gameId)
+                return false
+            }
+            val image = blobs.get(BlobStore.pageKey(gameId, pageNumber))
+            if (image == null) {
                 log.warn("Page {} of game {} missing, skipping", pageNumber, gameId)
-                return@forEach
+                continue
             }
 
             games.updateProgress(
                 id = gameId,
-                pagesProcessed = games.countTranscribed(gameId),
+                pagesProcessed = processed,
                 detail = "$pageNumber. kép beolvasása ($totalPages képből)",
             )
 
             // Pages were already normalised to a vision-sized JPEG at upload time,
             // so they go to the model exactly as stored. Re-encoding here would
             // only add a second generation of JPEG artefacts to the text.
-            val transcript = groq.transcribePage(page.imageData, pageNumber, totalPages)
+            val transcript = groq.transcribePage(image, pageNumber, totalPages)
             games.updateTranscript(gameId, pageNumber, transcript.text, transcript.printedPageNumber)
             notes.offer(RulebookPage(pageNumber, transcript.printedPageNumber, transcript.text))
+            if (transcript.text.isNotBlank()) processed++
 
             games.updateProgress(
                 id = gameId,
-                pagesProcessed = games.countTranscribed(gameId),
+                pagesProcessed = processed,
                 detail = "$pageNumber. kép beolvasva ($totalPages képből)",
             )
         }
+        return true
     }
 
     /**

@@ -6,6 +6,7 @@ import io.rulesassistant.bgra.service.GameNotFoundException
 import io.rulesassistant.bgra.service.GameNotReadyException
 import io.rulesassistant.bgra.service.InvalidUploadException
 import io.rulesassistant.bgra.service.UnsupportedImageException
+import io.rulesassistant.bgra.service.UploadTooLargeException
 import io.rulesassistant.bgra.tts.TtsException
 import io.rulesassistant.bgra.web.dto.ErrorResponse
 import org.slf4j.LoggerFactory
@@ -13,7 +14,7 @@ import org.springframework.http.HttpStatus
 import org.springframework.http.ResponseEntity
 import org.springframework.web.bind.annotation.ExceptionHandler
 import org.springframework.web.bind.annotation.RestControllerAdvice
-import org.springframework.web.multipart.MaxUploadSizeExceededException
+import org.springframework.http.converter.HttpMessageNotReadableException
 
 /**
  * Maps domain failures onto HTTP responses carrying a Hungarian message the UI
@@ -57,12 +58,12 @@ class ApiExceptionHandler {
         return error(HttpStatus.BAD_GATEWAY, "TTS_ERROR", e.message)
     }
 
-    @ExceptionHandler(MaxUploadSizeExceededException::class)
-    fun onTooLarge(e: MaxUploadSizeExceededException) = error(
-        HttpStatus.PAYLOAD_TOO_LARGE,
-        "UPLOAD_TOO_LARGE",
-        "A feltöltés túl nagy. Próbáld kevesebb oldallal, vagy kisebb felbontású képekkel.",
-    )
+    @ExceptionHandler(UploadTooLargeException::class)
+    fun onTooLarge(e: UploadTooLargeException) = error(HttpStatus.PAYLOAD_TOO_LARGE, "UPLOAD_TOO_LARGE", e.message)
+
+    @ExceptionHandler(HttpMessageNotReadableException::class)
+    fun onUnreadable(e: HttpMessageNotReadableException) =
+        error(HttpStatus.BAD_REQUEST, "BAD_REQUEST", "A kérés formátuma hibás.")
 
     @ExceptionHandler(Exception::class)
     fun onUnexpected(e: Exception): ResponseEntity<ErrorResponse> {

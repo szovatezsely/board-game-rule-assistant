@@ -26,3 +26,6 @@ venv/
 .vscode/
 *.iml
 .DS_Store
+
+# AWS deployment build output
+deploy/aws/build/

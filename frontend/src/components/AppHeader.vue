@@ -1,5 +1,14 @@
 <script setup lang="ts">
-import { RouterLink } from 'vue-router'
+import { RouterLink, useRouter } from 'vue-router'
+import { useSessionStore } from '@/stores/session'
+
+const session = useSessionStore()
+const router = useRouter()
+
+async function logout() {
+  await session.logout()
+  await router.push({ name: 'login' })
+}
 </script>
 
 <template>
@@ -17,6 +26,14 @@ import { RouterLink } from 'vue-router'
 
       <nav class="header__nav" aria-label="Fő navigáció">
         <RouterLink to="/" class="header__link">Könyvtár</RouterLink>
+        <button
+          v-if="session.required && session.authenticated"
+          type="button"
+          class="header__link header__logout"
+          @click="logout"
+        >
+          Kilépés
+        </button>
       </nav>
     </div>
   </header>
@@ -101,6 +118,12 @@ import { RouterLink } from 'vue-router'
   background: var(--surface);
 }
 
+.header__logout {
+  background: none;
+  cursor: pointer;
+  font-family: inherit;
+}
+
 /*
  * The full name and the nav compete for the same pixels on a phone. The
  * "társasjáték-" prefix goes first, then the nav (its only item points at "/",
@@ -116,8 +139,10 @@ import { RouterLink } from 'vue-router'
   }
 }
 
+/* On the narrowest phones only the library link goes; logging out stays reachable. */
 @media (max-width: 400px) {
-  .header__nav {
+  .header__nav .router-link-exact-active,
+  .header__nav a.header__link {
     display: none;
   }
 }

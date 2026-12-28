@@ -1,14 +1,22 @@
 <script setup lang="ts">
-import { onMounted } from 'vue'
+import { watch } from 'vue'
 import AppFooter from '@/components/AppFooter.vue'
 import AppHeader from '@/components/AppHeader.vue'
 import { useGamesStore } from '@/stores/games'
+import { useSessionStore } from '@/stores/session'
 
 const store = useGamesStore()
+const session = useSessionStore()
 
-// Probed once at boot so a missing GROQ_API_KEY is announced before the user
-// spends time photographing and uploading a rulebook.
-onMounted(() => store.loadServiceStatus())
+// Probed once logged in, so a missing GROQ_API_KEY is announced before the
+// user spends time photographing and uploading a rulebook.
+watch(
+  () => session.loaded && (!session.required || session.authenticated),
+  (ready) => {
+    if (ready) void store.loadServiceStatus()
+  },
+  { immediate: true },
+)
 </script>
 
 <template>
